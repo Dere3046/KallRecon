@@ -19,7 +19,6 @@ int kr_raana_discover(void)
 	struct raana_ctx ctx;
 	const struct kallrecon_hint *h = kr_hint();
 	unsigned long ti = 0;
-	int i;
 
 #if defined(CONFIG_X86_64) && defined(CONFIG_KALLSYMS_ABSOLUTE_PERCPU)
 	/* pre 6.18 x86 stores rb - 1 - addr descending
@@ -68,13 +67,12 @@ int kr_raana_discover(void)
 		ti = h->token_index;
 	} else {
 		if (!raana_run(&ctx) || !ctx.nti) {
+#ifndef KALLRECON_RAANA_FALLBACK
 			kr_fail_set(KALLRECON_NO_TOKEN_INDEX);
+#endif
 			return 0;
 		}
-		ti = ctx.ti_hits[0];
-		for (i = 1; i < ctx.nti; i++)
-			if (ctx.ti_hits[i] < ti)
-				ti = ctx.ti_hits[i];
+		ti = ctx.ceil;
 	}
 	ks_dbg("[raana] ti=0x%lx\n", ti);
 
@@ -90,8 +88,12 @@ int kr_raana_discover(void)
 	} else {
 		raana_offsets_phase(&ctx, ti, kltable_addr);
 	}
-	if (!kloffs_addr)
+	if (!kloffs_addr) {
+#ifndef KALLRECON_RAANA_FALLBACK
+		kr_fail_set(KALLRECON_NO_OFFSETS);
+#endif
 		return 0;
+	}
 
 	kr_layout_from_offsets(ti);
 	ks_dbg("[raana] offsets=0x%lx len=%u\n", kloffs_addr, klnum_val);
