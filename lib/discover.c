@@ -6,6 +6,7 @@
  */
 
 #include <linux/module.h>
+#include <linux/limits.h>
 #include <linux/string.h>
 #include <linux/kallsyms.h>
 #include <linux/vmalloc.h>
@@ -33,6 +34,35 @@ static inline u64 ks_zero_u32(u64 w)
 		~(w | 0x7FFFFFFF7FFFFFFFULL) & 0x8000000080000000ULL;
 }
 #endif
+
+void kr_scan_bounds(unsigned long kltable, unsigned long ti,
+			unsigned long sback, unsigned long sfwd,
+			unsigned long *start_out, unsigned long *end_out)
+{
+	unsigned long raw_start = kltable > sback ?
+		(kltable - sback) & ~KS_PAGE_MASK : kernel_base;
+	unsigned long scan_start = raw_start, scan_end;
+	unsigned char c;
+
+	if (scan_start < kernel_base && safe_read(&c, (void *)scan_start, 1)) {
+		unsigned long probe = kernel_base;
+
+		scan_start = kernel_base;
+		while (probe >= 0x1000 && probe - 0x1000 >= raw_start) {
+			probe -= 0x1000;
+			if (safe_read(&c, (void *)probe, 1))
+				break;
+			scan_start = probe;
+		}
+	}
+	if (ti > ULONG_MAX - KS_PAGE_MASK ||
+	    sfwd > ULONG_MAX - ti - KS_PAGE_MASK)
+		scan_end = ULONG_MAX & ~KS_PAGE_MASK;
+	else
+		scan_end = (ti + sfwd + KS_PAGE_MASK) & ~KS_PAGE_MASK;
+	*start_out = scan_start;
+	*end_out = scan_end;
+}
 
 #define KS_RUN_MAX	500000		/* run scan cap */
 #define KS_RB_SEARCH	4096		/* rb delta search range */
@@ -96,10 +126,37 @@ static void locate_token_table(void)
 		kltable_addr = tt;
 }
 
+static int verify_seq_samples(unsigned long check, int len, int stride)
+{
+	unsigned int vals[5];
+
+	for (int i = 0; i < 5; i++) {
+		if (stride == 3) {
+			unsigned char b[3];
+
+			if (safe_read(b, (void *)(check + (unsigned long)i * 3), 3))
+				return 0;
+			vals[i] = (b[0] << 16) | (b[1] << 8) | b[2];
+		} else if (safe_read(&vals[i],
+				    (void *)(check + (unsigned long)i * 4), 4)) {
+			return 0;
+		}
+		if (vals[i] >= (unsigned int)len)
+			return 0;
+		for (int j = 0; j < i; j++)
+			if (vals[i] == vals[j])
+				return 0;
+	}
+	return 1;
+}
+
 static int verify_offsets_rb(unsigned long cand, int len,
 			      unsigned long *rb_out, unsigned long *rb_addr_out)
 {
 	int skip = 0;
+
+	if (!len)
+		return 0;
 	for (skip = 0; skip < 20; skip++) {
 		u32 zv;
 		if (safe_read(&zv, (void *)(cand + skip * 4), 4))
@@ -108,10 +165,13 @@ static int verify_offsets_rb(unsigned long cand, int len,
 			break;
 	}
 
-	unsigned long real_cand = cand + skip * 4;
+	unsigned long real_cand = cand + (unsigned long)skip * 4;
 	int real_len = len - skip;
+	unsigned long base_rb;
 
-	unsigned long base_rb = (cand + len * 4 + 7) & ~7ULL;
+	if (real_len <= 0)
+		return 0;
+	base_rb = (cand + (unsigned long)len * 4 + 7) & ~7ULL;
 	for (int delta = 0; delta < KS_RB_SEARCH; delta += 8) {
 		for (int sgn = 0; sgn < 2; sgn++) {
 			unsigned long rb_addr;
@@ -120,10 +180,10 @@ static int verify_offsets_rb(unsigned long cand, int len,
 			if (delta == 0 && sgn == 1)
 				continue;
 			rb_addr = sgn ? base_rb + delta : base_rb - delta;
-			if (safe_read(&rb, (void *)rb_addr, 8))
+			if (safe_read(&rb, (void *)rb_addr, 8) || !rb)
 				continue;
-			if (rb_addr >= real_cand &&
-			    rb_addr + 8 <= real_cand + real_len * 4)
+			if (rb_addr < real_cand + (unsigned long)real_len * 4 &&
+			    rb_addr + 8 > real_cand)
 				continue;
 			{
 				unsigned long check = (rb_addr + 8 + 7) & ~7ULL;
@@ -131,28 +191,20 @@ static int verify_offsets_rb(unsigned long cand, int len,
 				unsigned int ns;
 				if (!safe_read(&ns, (void *)check, 4) &&
 				    (ns == (unsigned int)len ||
-				     ns == (unsigned int)(len - 1)))
+				     ns == (unsigned int)(len - 1) ||
+				     ns == (unsigned int)real_len ||
+				     ns == (unsigned int)(real_len - 1)))
 					ok = 1;
-				if (!ok) {
+				if (!ok &&
+				    (verify_seq_samples(check, len, 3) ||
+				     verify_seq_samples(check, len, 4)))
 					ok = 1;
-					for (int i = 0; i < 5 && ok; i++) {
-						unsigned char b[3];
-						unsigned int s;
-						if (safe_read(b, (void *)(check + i * 3), 3))
-							ok = 0;
-						else {
-							s = (b[0] << 16) | (b[1] << 8) | b[2];
-							if (s >= (unsigned int)len)
-								ok = 0;
-						}
-					}
-				}
 				if (!ok)
 					continue;
 			}
 
 			int vok = 1;
-			int mode = KS_MODE_RB;
+			int mode = -1;
 
 			if (real_len < 3) {
 				vok = 0;
@@ -183,8 +235,13 @@ static int verify_offsets_rb(unsigned long cand, int len,
 					}
 					ks_dbg("[kallrecon] mid[%d] @0x%lx = 0x%x\n",
 						i, at, o);
-					if (!ks_addr_try(rb, o, &mode))
+					int m = KS_MODE_RB;
+
+					if (!ks_addr_try(rb, o, &m) ||
+					    (i && m != mode))
 						vok = 0;
+					else if (!i)
+						mode = m;
 				}
 			}
 			if (!vok)
@@ -215,7 +272,7 @@ static int verify_offsets_selfrel(unsigned long cand, int len)
 		return 0;
 	if (safe_read(&o0, (void *)cand, 4))
 		return 0;
-	if (cand + (s32)o0 > kernel_base) {
+	if (cand + (s32)o0 > sprint_addr) {
 		ks_dbg("[kallrecon] selfrel reject: head 0x%lx\n",
 			cand + (s32)o0);
 		return 0;
@@ -337,84 +394,99 @@ static int scan_both(unsigned long start, unsigned long end,
 	int found = 0;
 	struct scan_run r2 = {0}, r3 = {0};
 	struct slide_win w;
-	unsigned int n = 0;
+	unsigned char *base = (unsigned char *)slide_buf;
 
 	if (slide_init(&w, start, KS_WIN_SIZE, KS_WIN_MARGIN))
 		return 0;
 
 	for (;;) {
-		unsigned long addr = slide_addr(&w);
-		u32 v;
+		unsigned int chunk_off = w.off;
+		unsigned int off = chunk_off;
+		unsigned int limit = w.next ? w.valid : w.chunksz;
+		unsigned long chunk_addr = slide_addr(&w);
 
-		if (addr >= end)
+		if (chunk_addr >= end)
 			break;
 
-		/* a hole hop breaks both runs: the data does not continue */
-		if (r2.active && addr != r2.prev_addr + 4)
-			scan_run_close(&r2, 0, best_cand, best_len, &found);
-		KS_FIRST_HIT(found);
-		if (r3.active && addr != r3.prev_addr + 4)
-			scan_run_close(&r3, 1, best_cand, best_len, &found);
-		KS_FIRST_HIT(found);
+		while (off + 4 <= limit) {
+			unsigned long addr = chunk_addr + (off - chunk_off);
+			u32 v;
 
-		v = *(u32 *)slide_ptr(&w, slide_buf);
+			if (addr >= end)
+				goto scan_done;
 
-		if (r2.active) {
-			if ((int)v < r2.prev) {
-				scan_run_close(&r2, 0, best_cand, best_len,
-					       &found);
-				KS_FIRST_HIT(found);
-				if (v == 0) {
-					r2.active = 1;
-					r2.cand = addr;
-					r2.prev = 0;
-					r2.len = 1;
+			/* a hole hop breaks both runs: the data does not continue */
+			if (r2.active && addr != r2.prev_addr + 4)
+				scan_run_close(&r2, 0, best_cand, best_len, &found);
+			KS_FIRST_HIT(found);
+			if (r3.active && addr != r3.prev_addr + 4)
+				scan_run_close(&r3, 1, best_cand, best_len, &found);
+			KS_FIRST_HIT(found);
+
+			v = *(u32 *)(base + off);
+
+			if (r2.active) {
+				if ((int)v < r2.prev) {
+					scan_run_close(&r2, 0, best_cand, best_len,
+						       &found);
+					KS_FIRST_HIT(found);
+					if (v == 0) {
+						r2.active = 1;
+						r2.cand = addr;
+						r2.prev = 0;
+						r2.len = 1;
+						r2.prev_addr = addr;
+					}
+				} else {
+					r2.prev = (int)v;
+					r2.len++;
 					r2.prev_addr = addr;
 				}
-			} else {
-				r2.prev = (int)v;
-				r2.len++;
+			} else if (v == 0) {
+				r2.active = 1;
+				r2.cand = addr;
+				r2.prev = 0;
+				r2.len = 1;
 				r2.prev_addr = addr;
 			}
-		} else if (v == 0) {
-			r2.active = 1;
-			r2.cand = addr;
-			r2.prev = 0;
-			r2.len = 1;
-			r2.prev_addr = addr;
-		}
 
-		if (r3.active) {
-			if ((s32)v < r3.prev - 4) {
-				scan_run_close(&r3, 1, best_cand, best_len,
-					       &found);
-				KS_FIRST_HIT(found);
-				if ((s32)v < 0) {
-					r3.active = 1;
-					r3.cand = addr;
+			if (r3.active) {
+				if ((s64)(s32)v < (s64)r3.prev - 4) {
+					scan_run_close(&r3, 1, best_cand, best_len,
+						       &found);
+					KS_FIRST_HIT(found);
+					if ((s32)v < 0) {
+						r3.active = 1;
+						r3.cand = addr;
+						r3.prev = (s32)v;
+						r3.len = 1;
+						r3.prev_addr = addr;
+					}
+				} else {
 					r3.prev = (s32)v;
-					r3.len = 1;
+					r3.len++;
 					r3.prev_addr = addr;
 				}
-			} else {
+			} else if ((s32)v < 0) {
+				r3.active = 1;
+				r3.cand = addr;
 				r3.prev = (s32)v;
-				r3.len++;
+				r3.len = 1;
 				r3.prev_addr = addr;
 			}
-		} else if ((s32)v < 0) {
-			r3.active = 1;
-			r3.cand = addr;
-			r3.prev = (s32)v;
-			r3.len = 1;
-			r3.prev_addr = addr;
+
+			off += 4;
 		}
 
-		if (((++n) & 0x3FF) == 0 && kr_timeout_hit())
+		if (kr_timeout_hit())
 			break;
-		if (slide_advance(&w, 4))
+		if (off == chunk_off)
+			off += 4;
+		if (slide_advance(&w, off - chunk_off))
 			break;
 	}
 
+scan_done:
 	if (r2.active)
 		scan_run_close(&r2, 0, best_cand, best_len, &found);
 	KS_FIRST_HIT(found);
@@ -468,15 +540,22 @@ static int scan_zerou32_rev(unsigned long start, unsigned long end,
 		unsigned long lo = pos - start > KS_WIN_SIZE ?
 			pos - KS_WIN_SIZE : start;
 		unsigned int n = (unsigned int)((pos - lo) / 4);
-		int i;
+		int read_fail, i;
 
 		if (!n)
 			break;
 		if (kr_timeout_hit())
 			return 0;
-		if (safe_read(slide_buf, (void *)lo, n * 4)) {
-			/* unreadable block: the run cannot continue across
-			 * it, commit what was collected and skip the block */
+		read_fail = safe_read(slide_buf, (void *)lo, n * 4);
+		if (read_fail && pos - lo > 0x1000) {
+			lo = pos - 0x1000;
+			if (lo < start)
+				lo = start;
+			n = (unsigned int)((pos - lo) / 4);
+			read_fail = safe_read(slide_buf, (void *)lo, n * 4);
+		}
+		if (read_fail) {
+			/* unreadable page: the run cannot continue across it */
 			if (len >= KS_RUN_MIN &&
 			    rev_commit(cand, len, head, best_cand, best_len))
 				return 1;
@@ -587,11 +666,12 @@ static unsigned long find_v3_num(unsigned long below, unsigned int n)
 		/* the scanned run may swallow a few bytes of whatever
 		 * follows the offsets table that happen to ascend with it,
 		 * so the real count sits at or just below n */
-		if (v <= n && v >= n - 16 && names_stream_ok(addr + 4))
+		if (v <= n && v >= (n > 16 ? n - 16 : 0) &&
+		    names_stream_ok(addr + 4))
 			return addr;
 		if (((++m) & 0x3FF) == 0 && kr_timeout_hit())
 			return 0;
-		if (slide_advance(&w, 4))
+		if (slide_next(&w, 4))
 			break;
 	}
 	return 0;
@@ -606,14 +686,17 @@ static int hint_run_len(unsigned long cand)
 	struct slide_win w;
 	unsigned int m = 0;
 	int n = 0, prev = 0, selfrel = 0, first = 1;
+	unsigned long prev_addr = 0;
 
 	if (slide_init(&w, cand, KS_WIN_SIZE, KS_WIN_MARGIN))
 		return 0;
 
 	for (;;) {
+		unsigned long addr = slide_addr(&w);
 		u32 v;
 
-		if (n >= KS_RUN_MAX)
+		if (n >= KS_RUN_MAX ||
+		    (n && addr != prev_addr + 4))
 			break;
 		v = *(u32 *)slide_ptr(&w, slide_buf);
 		if (first) {
@@ -622,20 +705,64 @@ static int hint_run_len(unsigned long cand)
 				return 0;
 			first = 0;
 		} else if (selfrel) {
-			if ((s32)v < prev - 4)
+			if ((s64)(s32)v < (s64)prev - 4)
 				break;
 		} else if ((int)v < prev) {
 			break;
 		}
 		prev = (int)v;
+		prev_addr = addr;
 		n++;
 		if (((++m) & 0x3FF) == 0 && kr_timeout_hit())
 			return 0;
-		if (slide_advance(&w, 4))
+		if (slide_next(&w, 4))
 			break;
 	}
 	return n;
 }
+
+#ifdef CONFIG_X86_64
+static int hint_run_len_abspcpu(unsigned long cand)
+{
+	struct slide_win w;
+	unsigned int m = 0, pcpu = 0;
+	int n = 0, prev = 0, saw_negative = 0;
+	unsigned long prev_addr = 0;
+
+	if (slide_init(&w, cand, KS_WIN_SIZE, KS_WIN_MARGIN))
+		return 0;
+
+	for (;;) {
+		unsigned long addr = slide_addr(&w);
+		u32 v;
+
+		if (n >= KS_RUN_MAX ||
+		    (n && addr != prev_addr + 4))
+			break;
+		v = *(u32 *)slide_ptr(&w, slide_buf);
+		if ((s32)v < 0) {
+			if ((pcpu || saw_negative) && (s32)v > prev)
+				break;
+			saw_negative = 1;
+			prev = (s32)v;
+		} else {
+			if (saw_negative || v > KS_PCPU_MAX ||
+			    pcpu >= KS_PCPU_EXT_MAX ||
+			    (pcpu && (int)v < prev))
+				break;
+			pcpu++;
+			prev = (int)v;
+		}
+		prev_addr = addr;
+		n++;
+		if (((++m) & 0x3FF) == 0 && kr_timeout_hit())
+			return 0;
+		if (slide_next(&w, 4))
+			break;
+	}
+	return saw_negative ? n : 0;
+}
+#endif
 
 /* hinted offsets still need an authoritative length: try the num_syms
  * word, the v1 rb adjacency and the run walk until one verifies with
@@ -643,7 +770,7 @@ static int hint_run_len(unsigned long cand)
 static int hint_commit_offsets(const struct kallrecon_hint *h,
 			       unsigned long *best_cand, int *best_len)
 {
-	int cands[3], nc = 0;
+	int cands[4], nc = 0;
 	u32 v0, ns;
 
 	if (safe_read(&v0, (void *)h->offsets, 4)) {
@@ -651,18 +778,22 @@ static int hint_commit_offsets(const struct kallrecon_hint *h,
 		return 0;
 	}
 
-	if (h->num_syms) {
+	if (h->num_syms && nc < 4) {
 		if (!safe_read(&ns, (void *)h->num_syms, 4))
 			cands[nc++] = (int)ns;
 	}
 	if (h->relative_base) {
 		unsigned long at = (h->relative_base + 8 + 7) & ~7ULL;
 
-		if (nc < 3 && !safe_read(&ns, (void *)at, 4))
+		if (nc < 4 && !safe_read(&ns, (void *)at, 4))
 			cands[nc++] = (int)ns;
 	}
-	if (nc < 3)
+	if (nc < 4)
 		cands[nc++] = hint_run_len(h->offsets);
+#ifdef CONFIG_X86_64
+	if (nc < 4)
+		cands[nc++] = hint_run_len_abspcpu(h->offsets);
+#endif
 
 	for (int i = 0; i < nc; i++) {
 		if (cands[i] < KS_RUN_MIN)
@@ -673,6 +804,11 @@ static int hint_commit_offsets(const struct kallrecon_hint *h,
 						best_cand, best_len);
 				return 1;
 			}
+#ifdef CONFIG_X86_64
+			if (commit_offsets(h->offsets, cands[i], best_cand,
+					   best_len))
+				return 1;
+#endif
 		} else if (commit_offsets(h->offsets, cands[i], best_cand,
 					  best_len)) {
 			return 1;
@@ -741,9 +877,8 @@ static int discover_kallsyms(unsigned long ti_addr)
 		goto found;
 	}
 
-	scan_start = kltable_addr > scan_back ?
-		(kltable_addr - scan_back) & ~KS_PAGE_MASK : kernel_base;
-	scan_end = (ti_addr + scan_fwd + KS_PAGE_MASK) & ~KS_PAGE_MASK;
+	kr_scan_bounds(kltable_addr, ti_addr, scan_back, scan_fwd,
+		       &scan_start, &scan_end);
 
 	ks_dbg("[kallrecon] scan 0x%lx-0x%lx kltable=0x%lx\n",
 		scan_start, scan_end, kltable_addr);
@@ -772,18 +907,31 @@ found:
 static unsigned long find_token_index(unsigned long start)
 {
 	struct slide_win w;
-	unsigned int n = 0;
+	unsigned char *base = (unsigned char *)slide_buf;
 
 	if (slide_init(&w, start, KS_WIN_SIZE, KS_WIN_MARGIN))
 		return 0;
 
 	for (;;) {
-		unsigned short *ti = (unsigned short *)slide_ptr(&w, slide_buf);
-		if (check_ti_strong(ti))
-			return slide_addr(&w);
-		if (((++n) & 0x3FF) == 0 && kr_timeout_hit())
+		unsigned int chunk_off = w.off;
+		unsigned int off = chunk_off;
+		unsigned int limit = w.next ? w.valid : w.chunksz;
+
+		while (off + 4 <= limit) {
+			u32 w0 = *(u32 *)(base + off);
+
+			if (w0 && !(w0 & 0xFFFFU) && off + 512 <= w.valid &&
+			    check_ti_strong((unsigned short *)(base + off))) {
+				w.off = off;
+				return slide_addr(&w);
+			}
+			off += 4;
+		}
+		if (kr_timeout_hit())
 			return 0;
-		if (slide_advance(&w, 4))
+		if (off == chunk_off)
+			off += 4;
+		if (slide_advance(&w, off - chunk_off))
 			break;
 	}
 	return 0;
@@ -798,9 +946,10 @@ static unsigned long detect_seqs_stride(unsigned long cand, unsigned int n,
 {
 	int points[] = {0, 1, 2, n/4, n/4+1, n/4+2, n/2, n/2+1, n/2+2,
 			3*n/4, 3*n/4+1, 3*n/4+2, n-3, n-2, n-1};
+	unsigned int vals[15];
 	int np = sizeof(points) / sizeof(points[0]);
 
-	if (!cand || !n)
+	if (!cand || n < 3)
 		return 0;
 
 	for (int i = 0; i < np; i++) {
@@ -826,6 +975,10 @@ static unsigned long detect_seqs_stride(unsigned long cand, unsigned int n,
 		}
 		if (seq >= n)
 			return 0;
+		vals[i] = seq;
+		for (int j = 0; j < i; j++)
+			if (vals[i] == vals[j])
+				return 0;
 	}
 	return cand;
 }
@@ -917,19 +1070,43 @@ static int resolve_layout_v3(void)
 
 	if (num) {
 		u32 ns;
-		if (!safe_read(&ns, (void *)num, 4)) {
-			klnum_addr = num;
-			klnum_val = ns;
-			if (h->names) {
-				klnames_addr = h->names;
-			} else {
-				klnames_addr = num + 4;
-				if (!names_auto_ok(klnames_addr)) {
-					kr_fail_set(KALLRECON_NO_LAYOUT);
-					return 0;
-				}
+
+		if (safe_read(&ns, (void *)num, 4) ||
+		    ns < KS_RUN_MIN || ns > KS_RUN_MAX) {
+			if (h->num_syms)
+				goto invalid;
+			kr_fail_set(KALLRECON_NO_LAYOUT);
+			return 0;
+		}
+		if (h->num_syms) {
+			if (h->offsets) {
+				int run_len = hint_run_len(kloffs_addr);
+
+				if (run_len < KS_RUN_MIN ||
+				    ns > (unsigned int)run_len ||
+				    ns < (unsigned int)(run_len > 16 ?
+							run_len - 16 : 0))
+					goto invalid;
+			} else if (ns > klnum_val ||
+				   ns < (klnum_val > 16 ? klnum_val - 16 : 0)) {
+				goto invalid;
 			}
 		}
+		klnum_addr = num;
+		klnum_val = ns;
+		if (h->names) {
+			klnames_addr = h->names;
+		} else {
+			klnames_addr = num + 4;
+			if (!names_auto_ok(klnames_addr)) {
+				kr_fail_set(KALLRECON_NO_LAYOUT);
+				return 0;
+			}
+		}
+	}
+	if (!h->names && !klnum_addr) {
+		kr_fail_set(KALLRECON_NO_LAYOUT);
+		return 0;
 	}
 
 	if (h->markers) {
@@ -943,7 +1120,8 @@ static int resolve_layout_v3(void)
 
 		/* v3 labels are .balign 4 (not 8): the array start is size
 		 * bytes below token_table with no padding between them */
-		klmarks_addr = (kltable_addr - markers_cnt * 4) & ~3ULL;
+		klmarks_addr = (kltable_addr -
+				(unsigned long)markers_cnt * 4) & ~3ULL;
 	}
 
 	if (h->seqs) {
@@ -989,6 +1167,10 @@ static int resolve_layout_v1(void)
 			goto invalid;
 		klnames_addr = h->names;
 	} else {
+		if (!klnum_addr) {
+			kr_fail_set(KALLRECON_NO_LAYOUT);
+			return 0;
+		}
 		klnames_addr = (klnum_addr + 4 + 7) & ~7ULL;
 		if (!names_auto_ok(klnames_addr)) {
 			kr_fail_set(KALLRECON_NO_LAYOUT);
@@ -1002,7 +1184,7 @@ static int resolve_layout_v1(void)
 		locate_token_table();
 
 	unsigned int markers_cnt = (klnum_val + 255) / 256;
-	unsigned long marks_size = markers_cnt * 4;
+	unsigned long marks_size = (unsigned long)markers_cnt * 4;
 
 	if (h->seqs) {
 		klseqs_addr = detect_seqs_any(h->seqs, klnum_val);
@@ -1010,7 +1192,7 @@ static int resolve_layout_v1(void)
 			goto invalid;
 	} else {
 		unsigned long seqs_cand = kltable_addr ?
-			(kltable_addr - klnum_val * 3) & ~7ULL : 0;
+			(kltable_addr - (unsigned long)klnum_val * 3) & ~7ULL : 0;
 
 		klseqs_addr = detect_seqs_any(seqs_cand, klnum_val);
 		if (!klseqs_addr && kltable_addr) {
@@ -1035,6 +1217,111 @@ static int resolve_layout_v1(void)
 
 invalid:
 	kr_fail_set(KALLRECON_HINT_INVALID);
+	return 0;
+}
+
+static unsigned long scan_v2_num_match(const unsigned char *blk,
+				       unsigned long block_lo,
+				       unsigned int off)
+{
+	unsigned int v32;
+	unsigned long a = block_lo + off;
+
+	memcpy(&v32, blk + off, 4);
+	if ((v32 == klnum_val || v32 == klnum_val - 1) &&
+	    a <= ULONG_MAX - 11 &&
+	    names_auto_ok((a + 4 + 7) & ~7ULL))
+		return a;
+	return 0;
+}
+
+static unsigned long scan_v2_num_range(unsigned long hi, unsigned long lo,
+					unsigned int *n_checks)
+{
+	unsigned char blk[0x200];
+#ifdef KALLRECON_RAANA_NUM
+	const u64 num0 = 0x0000000100000001ULL * klnum_val;
+	const u64 num1 = 0x0000000100000001ULL * (klnum_val - 1);
+#endif
+
+	hi &= ~3ULL;
+	lo &= ~3ULL;
+	while (hi >= lo) {
+		unsigned long block_lo = hi - lo > sizeof(blk) - 4 ?
+			hi - (sizeof(blk) - 4) : lo;
+		unsigned int nb = (unsigned int)(hi - block_lo + 4);
+
+		if (((++*n_checks) & 0x3FF) == 0 && kr_timeout_hit())
+			return 0;
+		if (!safe_read(blk, (void *)block_lo, nb)) {
+#ifdef KALLRECON_RAANA_NUM
+			/* keep highest matches first, like the fallback walk */
+			unsigned int pairs_end = nb;
+			unsigned int off;
+
+			if (nb & 7) {
+				unsigned long a;
+
+				pairs_end -= 4;
+				a = scan_v2_num_match(blk, block_lo, pairs_end);
+				if (a)
+					return a;
+			}
+			for (off = pairs_end; off >= 8; off -= 8) {
+				unsigned int base = off - 8;
+				u64 w, z;
+
+				memcpy(&w, blk + base, 8);
+				z = ks_zero_u32(w ^ num0) |
+				    ks_zero_u32(w ^ num1);
+				while (z) {
+					unsigned int bit = 63 - __builtin_clzll(z);
+					unsigned int candidate_off = base + (bit >> 3) - 3;
+					unsigned long a;
+
+					z &= ~(1ULL << bit);
+					a = scan_v2_num_match(blk, block_lo,
+							     candidate_off);
+					if (a)
+						return a;
+				}
+			}
+#else
+			unsigned int off = nb - 4;
+
+			for (;;) {
+				unsigned long a = scan_v2_num_match(blk,
+								    block_lo, off);
+
+				if (a)
+					return a;
+				if (!off)
+					break;
+				off -= 4;
+			}
+#endif
+		} else {
+			unsigned long a = hi;
+
+			for (;;) {
+				unsigned int v32;
+
+				if (((++*n_checks) & 0x3FF) == 0 && kr_timeout_hit())
+					return 0;
+				if (!safe_read(&v32, (void *)a, 4) &&
+				    (v32 == klnum_val || v32 == klnum_val - 1) &&
+				    a <= ULONG_MAX - 11 &&
+				    names_auto_ok((a + 4 + 7) & ~7ULL))
+					return a;
+				if (a < block_lo + 4)
+					break;
+				a -= 4;
+			}
+		}
+		if (block_lo == lo)
+			break;
+		hi = block_lo - 4;
+	}
 	return 0;
 }
 
@@ -1064,7 +1351,7 @@ static int resolve_layout_v2(void)
 		klmarks_addr = h->markers;
 	} else if (kltable_addr && klnum_val) {
 		unsigned int markers_cnt = (klnum_val + 255) / 256;
-		unsigned long marks_size = markers_cnt * 4;
+		unsigned long marks_size = (unsigned long)markers_cnt * 4;
 
 		/* the token_table label carries its own .balign 8, so up to
 		 * 7 pad bytes sit between the markers array and the label:
@@ -1082,113 +1369,35 @@ static int resolve_layout_v2(void)
 		    (ns != klnum_val && ns != klnum_val - 1))
 			goto invalid;
 	} else if (klmarks_addr && klnum_val) {
+		unsigned int markers_cnt = (klnum_val + 255) / 256;
 		unsigned long end_addr = klmarks_addr > 0x300000 ?
 			klmarks_addr - 0x300000 : kernel_base;
-		unsigned long addr = klmarks_addr & ~3ULL;
-		unsigned char blk[0x400];
-
-#ifdef KALLRECON_RAANA_NUM
-		const u64 num0 = 0x0000000100000001ULL *
-			(unsigned int)klnum_val;
-		const u64 num1 = 0x0000000100000001ULL *
-			(unsigned int)(klnum_val - 1);
-#endif
+		unsigned int last_m;
 
 		end_addr &= ~3ULL;
-		while (addr >= end_addr) {
-			unsigned long lo = addr > end_addr + sizeof(blk) - 4 ?
-				addr - (sizeof(blk) - 4) : end_addr;
-			unsigned int nb = (unsigned int)(addr + 4 - lo);
-			unsigned int off;
-			int found = 0;
+		if (!safe_read(&last_m,
+			       (void *)(klmarks_addr +
+					(unsigned long)(markers_cnt - 1) * 4), 4) &&
+		    last_m > 0 && last_m < klmarks_addr) {
+			unsigned long est = (klmarks_addr - last_m) & ~3ULL;
+			unsigned long lo = est > 0x10000 ? est - 0x10000 : 0;
 
-			if (((++n) & 0x3FF) == 0 && kr_timeout_hit())
-				return 0;
-			if (!safe_read(blk, (void *)lo, nb)) {
-#ifdef KALLRECON_RAANA_NUM
-				unsigned long cand = 0;
-
-				/* ascending swar scan the highest match in
-				 * the block is the walk's first match */
-				for (off = 0; off + 8 <= nb; off += 8) {
-					u64 w, z;
-
-					memcpy(&w, blk + off, 8);
-					z = ks_zero_u32(w ^ num0) |
-					    ks_zero_u32(w ^ num1);
-					while (z) {
-						unsigned long a = lo + off +
-							(__builtin_ctzll(z) >> 3) - 3;
-						unsigned int v32;
-
-						z &= z - 1;
-						memcpy(&v32, (void *)a, 4);
-						if (v32 == klnum_val ||
-						    v32 == klnum_val - 1)
-							cand = a;
-					}
-				}
-				for (; off + 4 <= nb; off += 4) {
-					unsigned int v32;
-
-					memcpy(&v32, blk + off, 4);
-					if (v32 == klnum_val ||
-					    v32 == klnum_val - 1)
-						cand = lo + off;
-				}
-				if (cand) {
-					klnum_addr = cand;
-					found = 1;
-				}
-#else
-				for (off = nb - 4; ; off -= 4) {
-					unsigned int v32;
-
-					memcpy(&v32, blk + off, 4);
-					if (v32 == klnum_val ||
-					    v32 == klnum_val - 1) {
-						klnum_addr = lo + off;
-						found = 1;
-						break;
-					}
-					if (off == 0)
-						break;
-				}
-#endif
-			} else {
-				unsigned long a2 = addr;
-
-				while (a2 >= lo) {
-					unsigned int v32;
-
-					if (((++n) & 0x3FF) == 0 &&
-					    kr_timeout_hit())
-						return 0;
-					if (!safe_read(&v32, (void *)a2, 4) &&
-					    (v32 == klnum_val ||
-					     v32 == klnum_val - 1)) {
-						klnum_addr = a2;
-						found = 1;
-						break;
-					}
-					if (a2 < lo + 4)
-						break;
-					a2 -= 4;
-				}
-			}
-			if (found)
-				break;
-			if (lo == end_addr)
-				break;
-			addr = lo - 4;
+			klnum_addr = scan_v2_num_range(est, lo, &n);
 		}
+		if (!klnum_addr)
+			klnum_addr = scan_v2_num_range(klmarks_addr & ~3ULL,
+						       end_addr, &n);
 	}
 
 	if (h->names) {
 		if (!names_stream_ok(h->names))
 			goto invalid;
 		klnames_addr = h->names;
-	} else if (klnum_addr) {
+	} else {
+		if (!klnum_addr) {
+			kr_fail_set(KALLRECON_NO_LAYOUT);
+			return 0;
+		}
 		klnames_addr = (klnum_addr + 4 + 7) & ~7ULL;
 		if (!names_auto_ok(klnames_addr)) {
 			kr_fail_set(KALLRECON_NO_LAYOUT);
@@ -1291,6 +1500,10 @@ void kr_discover_reset(void)
 	kl_layout = LAYOUT_V2;
 	is_v1_layout = 0;
 	kl_addr_mode = KS_MODE_RB;
+	kallrecon_klp = NULL;
+#ifdef KALLRECON_MODULE_LOOKUP
+	kallrecon_module_klp = NULL;
+#endif
 	kr_markers_reset();
 	kr_cleanup_reset();
 	kr_fail_clear();
@@ -1320,6 +1533,7 @@ int kr_discover_layout(void)
 	if (kr_raana_discover())
 		goto resolved;
 #ifndef KALLRECON_RAANA_FALLBACK
+	kr_fail_set(KALLRECON_NO_OFFSETS);
 	return 0;
 #endif
 #endif
@@ -1375,10 +1589,18 @@ resolved:
 	 */
 	if (klbase_addr && klnum_addr) {
 		u32 ns;
-		if (!safe_read(&ns, (void *)klnum_addr, 4) && ns) {
-			kloffs_addr =
+
+		if (!h->offsets && !safe_read(&ns, (void *)klnum_addr, 4) &&
+		    ns && klbase_addr > (unsigned long)ns * 4) {
+			unsigned long recomputed =
 				(klbase_addr - (unsigned long)ns * 4) & ~7ULL;
-			klnum_val = ns;
+			unsigned long delta = recomputed > kloffs_addr ?
+				recomputed - kloffs_addr : kloffs_addr - recomputed;
+
+			if (delta <= 64) {
+				kloffs_addr = recomputed;
+				klnum_val = ns;
+			}
 		}
 	}
 

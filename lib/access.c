@@ -28,6 +28,8 @@ int ks_addr_try(unsigned long rb, u32 off, int *mode)
 {
 	char name[KSYM_SYMBOL_LEN];
 
+	if (!rb)
+		return 0;
 #ifdef CONFIG_X86_64
 	{
 		s32 so = (s32)off;
@@ -44,15 +46,6 @@ int ks_addr_try(unsigned long rb, u32 off, int *mode)
 #endif
 	sprint_symbol(name, rb + off);
 	ks_dbg("[kallrecon] try rb  0x%x -> 0x%lx '%s'\n", off, rb + off, name);
-	if (!(name[0] == '0' && name[1] == 'x')) {
-		*mode = KS_MODE_RB;
-		return 1;
-	}
-	/* rb+off may land in the .head.text gap; kernel_base fixes the
-	 * verification while the rb+off value itself stays correct */
-	sprint_symbol(name, kernel_base + off);
-	ks_dbg("[kallrecon] try kb  0x%x -> 0x%lx '%s'\n", off, kernel_base + off,
-		name);
 	if (!(name[0] == '0' && name[1] == 'x')) {
 		*mode = KS_MODE_RB;
 		return 1;
