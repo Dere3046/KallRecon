@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
+#include <linux/limits.h>
 #include <linux/printk.h>
 #include "../lib/core.h"
 #include "dbg.h"
@@ -54,7 +55,7 @@ static void dbg_scan_range(void)
 static void dbg_discovery(void)
 {
 	pr_info("[dbg] sorted=%u layout=v%d kloffs=0x%lx\n",
-		klnum_val, is_v1_layout ? 1 : 2, kloffs_addr);
+		klnum_val, kl_layout, kloffs_addr);
 
 	if (klnum_val)
 		pr_info("[dbg] klbase=0x%lx=0x%lx\n", klbase_addr, klbase_val);
@@ -77,7 +78,7 @@ static void dbg_sprint_verify(void)
 		u32 o;
 		if (safe_read(&o, (void *)(kloffs_addr + i * 4), 4))
 			break;
-		sprint_symbol(name, klbase_val + o);
+		sprint_symbol(name, sym_addr(i));
 		pr_info("[dbg]   offs[%d]=0x%x -> '%s'\n", i, o, name);
 		if (name[0] == '0' && name[1] == 'x') {
 			sprint_symbol(name, (u64)o);
@@ -90,7 +91,6 @@ static void dbg_sample_names(void)
 {
 	char nbuf[256];
 	int pts[] = {0, 1, 2, 3, 4, -1};
-	unsigned int marker_off = 0;
 
 	if (!klnames_addr || !klnum_val || !kltable_addr || !klindex_addr)
 		return;
@@ -103,7 +103,11 @@ static void dbg_sample_names(void)
 
 		unsigned int seq = get_sym_seq(idx);
 		unsigned int off = get_sym_offset(seq);
-		int sz = expand_sym(off, nbuf, sizeof(nbuf));
+		int sz;
+
+		if (off == UINT_MAX)
+			continue;
+		sz = expand_sym(off, nbuf, sizeof(nbuf));
 		if (!sz)
 			continue;
 		pr_info("[dbg]   [%d] '%s'\n", idx, nbuf);
