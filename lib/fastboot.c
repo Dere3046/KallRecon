@@ -10,6 +10,7 @@
 #include <linux/kallsyms.h>
 #include <linux/string.h>
 #include "core.h"
+#include "hint.h"
 #include "fastboot.h"
 
 /* sprint walk both ways from the anchor in turn, LTO decides which
@@ -44,6 +45,8 @@ static int fast_step(unsigned long *addr, int up)
 			d = c - '0';
 		else if (c >= 'a' && c <= 'f')
 			d = c - 'a' + 10;
+		else if (c >= 'A' && c <= 'F')
+			d = c - 'A' + 10;
 		else
 			return -1;
 		off = (off << 4) | d;
@@ -60,6 +63,8 @@ static int fast_step(unsigned long *addr, int up)
 			d = c - '0';
 		else if (c >= 'a' && c <= 'f')
 			d = c - 'a' + 10;
+		else if (c >= 'A' && c <= 'F')
+			d = c - 'A' + 10;
 		else
 			break;
 		size = (size << 4) | d;
@@ -71,7 +76,8 @@ static int fast_step(unsigned long *addr, int up)
 	if (!strncmp(buf, klp_name, sizeof(klp_name) - 1)) {
 		char e = buf[sizeof(klp_name) - 1];
 
-		if (e == '+' || e == '$' || e == '.') {
+		if (e == '+' || e == '$' ||
+		    !strncmp(buf + sizeof(klp_name) - 1, ".llvm.", 6)) {
 			*addr -= off;	/* symbol start */
 			return 1;
 		}
@@ -87,8 +93,8 @@ static int fast_step(unsigned long *addr, int up)
 		/* step to the previous function boundary */
 		if (off)
 			*addr = (*addr - off) - 1;
-		else if (*addr > 4)
-			*addr -= 4;
+		else if (*addr > 1)
+			*addr -= 1;
 		else
 			return -1;
 	}
@@ -101,6 +107,8 @@ unsigned long fast_find_klp(void)
 	int up_dead = 0, down_dead = 0;
 
 	for (int i = 0; i < 200000 && (!up_dead || !down_dead); i++) {
+		if (!(i & 0x3FF) && kr_timeout_hit())
+			break;
 		if (!up_dead) {
 			int r = fast_step(&up, 1);
 

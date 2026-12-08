@@ -15,6 +15,7 @@
 #include "discover.h"
 #include "fastboot.h"
 #include "hint.h"
+#include "symbol.h"
 
 unsigned long sprint_addr;
 unsigned long kernel_base;
@@ -43,15 +44,27 @@ static int ks_done;
 
 static int ks_layout_ready(void)
 {
-	return kloffs_addr && klnames_addr && klnum_val;
+	return kloffs_addr && klnames_addr && klnum_val &&
+	       klindex_addr && kltable_addr;
 }
 
 static int ks_discover_once(void)
 {
-	if (!kr_discover_layout())
+	kr_hint_latch();
+	if (!kr_discover_layout()) {
+		kloffs_addr = 0;
+		klnum_val = 0;
+		klnames_addr = 0;
 		return 0;
-	if (!ks_layout_ready())
+	}
+	if (!ks_layout_ready()) {
 		kr_fail_set(KALLRECON_NO_LAYOUT);
+		kloffs_addr = 0;
+		klnum_val = 0;
+		klnames_addr = 0;
+		return 0;
+	}
+	kr_token_cache_prime();
 	return 1;
 }
 
@@ -89,12 +102,13 @@ void find_kallsyms_base(void)
 {
 	mutex_lock(&ks_lock);
 	if (!ks_done) {
+		mutex_lock(&ks_linear_lock);
+		kr_token_cache_reset();
 		kr_discover_reset();
-		if (ks_discover_once()) {
-			ks_done = 1;
-			if (ks_layout_ready())
-				ks_resolve_klp();
-		}
+		ks_done = ks_discover_once();
+		mutex_unlock(&ks_linear_lock);
+		if (ks_done)
+			ks_resolve_klp();
 	}
 	mutex_unlock(&ks_lock);
 }
@@ -105,12 +119,15 @@ int kallrecon_retry(void)
 
 	mutex_lock(&ks_lock);
 	if (!ks_layout_ready()) {
+		mutex_lock(&ks_linear_lock);
+		kr_token_cache_reset();
 		kr_discover_reset();
-		if (!ks_discover_once()) {
+		ks_done = ks_discover_once();
+		mutex_unlock(&ks_linear_lock);
+		if (!ks_done) {
 			mutex_unlock(&ks_lock);
 			return 0;
 		}
-		ks_done = 1;
 	}
 	if (ks_layout_ready() && !kallrecon_klp)
 		ks_resolve_klp();

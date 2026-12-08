@@ -60,6 +60,7 @@ void kallrecon_layout_get(struct kallrecon_layout *out);
 enum kallrecon_fail kallrecon_fail_reason(void);
 
 const struct kallrecon_hint *kr_hint(void);
+void kr_hint_latch(void);
 int kr_hint_active(void);
 void kr_fail_set(enum kallrecon_fail r);
 void kr_fail_clear(void);
