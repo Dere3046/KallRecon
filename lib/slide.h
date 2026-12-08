@@ -9,6 +9,7 @@
 #define SLIDE_H
 
 #include <linux/types.h>
+#include <linux/compiler.h>
 
 #define KS_WIN_SIZE	(64 * 1024)	/* slide window chunk */
 #define KS_WIN_MARGIN	512		/* slide window overlap */
@@ -28,6 +29,17 @@ struct slide_win {
 int slide_init(struct slide_win *w, unsigned long pos,
 	       unsigned int chunksz, unsigned int margin);
 int slide_advance(struct slide_win *w, unsigned int n);
+
+static inline int slide_next(struct slide_win *w, unsigned int n)
+{
+	unsigned int limit = w->next ? w->valid : w->chunksz;
+
+	if (likely(n < limit && w->off < limit - n)) {
+		w->off += n;
+		return 0;
+	}
+	return slide_advance(w, n);
+}
 
 static inline void *slide_ptr(const struct slide_win *w, const void *buf)
 {
