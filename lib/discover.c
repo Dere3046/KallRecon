@@ -293,7 +293,7 @@ static int verify_offsets_selfrel(unsigned long cand, int len)
 		sprint_symbol(name, a);
 		ks_dbg("[kallrecon] mid[%d] @0x%lx = 0x%x -> 0x%lx '%s'\n",
 			i, at, o, a, name);
-		if (name[0] == '0' && name[1] == 'x')
+		if (!ks_sym_exact(name))
 			return 0;
 	}
 
@@ -648,12 +648,18 @@ static int names_auto_ok(unsigned long names)
  * count and validating the names stream that follows. */
 static unsigned long find_v3_num(unsigned long below, unsigned int n)
 {
-	unsigned long start = below > KS_NUM_SEARCH ?
-		below - KS_NUM_SEARCH : kernel_base;
+	unsigned long start, end;
 	struct slide_win w;
 	unsigned int m = 0;
+	unsigned char c;
 
-	if (slide_init(&w, start, KS_WIN_SIZE, KS_WIN_MARGIN))
+	kr_scan_bounds(below, below, KS_NUM_SEARCH, 0, &start, &end);
+	while (start < below && safe_read(&c, (void *)start, 1)) {
+		if (below - start <= 0x1000)
+			return 0;
+		start += 0x1000;
+	}
+	if (start >= below || slide_init(&w, start, KS_WIN_SIZE, KS_WIN_MARGIN))
 		return 0;
 
 	for (;;) {

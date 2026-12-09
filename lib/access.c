@@ -7,6 +7,7 @@
 
 #include <linux/module.h>
 #include <linux/printk.h>
+#include <linux/string.h>
 #include <linux/uaccess.h>
 #include <linux/kallsyms.h>
 #include "core.h"
@@ -18,6 +19,18 @@ int kl_addr_mode = KS_MODE_RB;
 int safe_read(void *dst, const void *src, size_t sz)
 {
 	return copy_from_kernel_nofault(dst, src, sz);
+}
+
+int ks_sym_exact(const char *name)
+{
+	const char *p;
+
+	if (!name || (name[0] == '0' && name[1] == 'x'))
+		return 0;
+	p = strrchr(name, '+');
+	if (!p)
+		return 0;
+	return !strncmp(p, "+0x0/", 5) || !strncmp(p, "+0/", 3);
 }
 
 /* empirically pick the address formula: try candidates in priority
@@ -38,7 +51,7 @@ int ks_addr_try(unsigned long rb, u32 off, int *mode)
 
 		sprint_symbol(name, a);
 		ks_dbg("[kallrecon] try abs 0x%x -> 0x%lx '%s'\n", off, a, name);
-		if (!(name[0] == '0' && name[1] == 'x')) {
+		if (ks_sym_exact(name)) {
 			*mode = KS_MODE_ABSPCPU;
 			return 1;
 		}
@@ -46,7 +59,7 @@ int ks_addr_try(unsigned long rb, u32 off, int *mode)
 #endif
 	sprint_symbol(name, rb + off);
 	ks_dbg("[kallrecon] try rb  0x%x -> 0x%lx '%s'\n", off, rb + off, name);
-	if (!(name[0] == '0' && name[1] == 'x')) {
+	if (ks_sym_exact(name)) {
 		*mode = KS_MODE_RB;
 		return 1;
 	}
