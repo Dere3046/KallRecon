@@ -46,6 +46,13 @@ the device for GKI 6.6 testing.
 
 Thanks to [Alhkxsj](https://github.com/Alhkxsj) for providing
 the device for GKI 6.6 testing and fix x86.
+
+Thanks to [ninondev](https://github.com/ninondev) for reporting
+the token table bounds issue.
+
+Thanks to [ha7v](https://github.com/ha7v) for security hardening,
+lookup/discovery optimizations, and ARM64/x86_64 runtime testing.
+
 ## license
 
 GPL-2.0
