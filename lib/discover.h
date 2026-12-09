@@ -19,5 +19,8 @@ int kr_discover_layout(void);
 void kr_discover_reset(void);
 int kr_setup_token_table(unsigned long ti);
 void kr_layout_from_offsets(unsigned long ti);
+void kr_scan_bounds(unsigned long kltable, unsigned long ti,
+		    unsigned long sback, unsigned long sfwd,
+		    unsigned long *start_out, unsigned long *end_out);
 
 #endif

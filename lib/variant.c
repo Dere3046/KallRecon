@@ -5,7 +5,9 @@
  * Copyright (C) 2026 dere3046
  */
 
+#include <linux/limits.h>
 #include <linux/string.h>
+#include <linux/kallsyms.h>
 #include "core.h"
 #include "slide.h"
 #include "symbol.h"
@@ -33,7 +35,7 @@ static int ks_resync_marker(struct slide_win *w, unsigned int *idx,
 	for (; m * 256 < klnum_val; m++) {
 		u32 mo;
 
-		if (safe_read(&mo, (void *)(klmarks_addr + m * 4), 4))
+		if (safe_read(&mo, (void *)(klmarks_addr + (unsigned long)m * 4), 4))
 			break;
 		if (slide_init(w, klnames_addr + mo,
 			       KS_WIN_SIZE, KS_WIN_MARGIN))
@@ -51,40 +53,36 @@ static int ks_bisect_on;
 
 void kallrecon_set_variant_bisect(int enable)
 {
-	ks_bisect_on = enable ? 1 : 0;
-}
-
-/* strip the first LTO suffix
- * the sort space of the 6.1 and 6.6 seqs tables */
-static void ks_strip_llvm(char *s)
-{
-	char *p = strstr(s, ".llvm.");
-
-	if (p)
-		*p = '\0';
+	WRITE_ONCE(ks_bisect_on, enable ? 1 : 0);
 }
 
 /* collect the best qualifying entries of one sorted space
  * smallest address among matches and among cfi_jt entries
  * a prefix cluster is contiguous so one lower bound plus a short walk suffices
  * an error return marks the space unreliable */
-static int ks_bisect_space(const char *name, size_t name_len, int cleaned,
-			   unsigned long *first, unsigned long *cfi)
+static noinline int ks_bisect_walk(const char *name, size_t name_len, int cleaned,
+				   unsigned long *first, unsigned long *cfi,
+				   char *raw)
 {
-	char nbuf[256];
 	int low = 0, high = (int)klnum_val;
 	unsigned int pos, n;
+	int trunc;
 
 	while (low < high) {
 		int mid = low + (high - low) / 2;
 		unsigned int seq = get_sym_seq(mid);
 		unsigned int off = get_sym_offset(seq);
 
-		if (!expand_sym(off, nbuf, sizeof(nbuf)))
+		if (off == UINT_MAX ||
+		    !ks_expand_sym_checked(off, raw, KSYM_NAME_LEN, &trunc))
 			return -1;
-		if (cleaned)
-			ks_strip_llvm(nbuf);
-		if (strcmp(nbuf, name) < 0)
+		if (cleaned) {
+			char *p = strstr(raw, ".llvm.");
+
+			if (p)
+				*p = '\0';
+		}
+		if (strcmp(raw, name) < 0)
 			low = mid + 1;
 		else
 			high = mid;
@@ -94,19 +92,27 @@ static int ks_bisect_space(const char *name, size_t name_len, int cleaned,
 	for (n = 0; n < KS_BISECT_CLUSTER_MAX && pos < klnum_val; n++, pos++) {
 		unsigned int seq = get_sym_seq(pos);
 		unsigned int off = get_sym_offset(seq);
-		char raw[256], key[256];
 		unsigned long addr;
-		size_t nlen;
+		size_t nlen, key_len;
 
-		if (!expand_sym(off, raw, sizeof(raw)))
+		if (off == UINT_MAX ||
+		    !ks_expand_sym_checked(off, raw, KSYM_NAME_LEN, &trunc))
 			return -1;
-		strscpy(key, raw, sizeof(key));
-		if (cleaned)
-			ks_strip_llvm(key);
-		if (strncmp(key, name, name_len) != 0)
-			break;
-
 		nlen = strlen(raw);
+		key_len = nlen;
+		if (cleaned) {
+			char *p = strstr(raw, ".llvm.");
+
+			if (p)
+				key_len = p - raw;
+		}
+		if (key_len < name_len || strncmp(raw, name, name_len) != 0)
+			break;
+		if (key_len > name_len && (unsigned char)raw[name_len] > 0x2e)
+			break;
+		if (trunc)
+			continue;
+
 		if (strcmp(raw, name) != 0) {
 			if (nlen <= name_len ||
 			    strncmp(raw, name, name_len) != 0 ||
@@ -128,6 +134,14 @@ static int ks_bisect_space(const char *name, size_t name_len, int cleaned,
 	if (n >= KS_BISECT_CLUSTER_MAX && pos < klnum_val)
 		return -1;
 	return 0;
+}
+
+static noinline int ks_bisect_space(const char *name, size_t name_len, int cleaned,
+				    unsigned long *first, unsigned long *cfi)
+{
+	char raw[KSYM_NAME_LEN];
+
+	return ks_bisect_walk(name, name_len, cleaned, first, cfi, raw);
 }
 
 /* search both sort spaces the version families use then merge
@@ -155,14 +169,19 @@ static int ks_bisect_try(const char *name, size_t name_len,
 /* full expansion reference for one entry
  * exact or dot dollar boundary prefix or cfi_jt variant
  * every decode anomaly is a non match */
-static int ks_match_slow(const unsigned char *enc, const char *name,
-			 size_t name_len)
+static int ks_match_slow(const unsigned char *enc, const unsigned short *ti,
+			 const unsigned char *tt, unsigned int tt_len,
+			 const char *name, size_t name_len)
 {
 	static const char cfi_suffix[] = ".cfi_jt";
-	char nbuf[256];
+	char nbuf[KSYM_NAME_LEN];
 	size_t nlen;
+	int trunc;
 
-	if (!ks_expand_raw(enc, ti_buf, tt_buf, nbuf, sizeof(nbuf)))
+	if (!ks_expand_raw_bounded(enc, ti, tt, tt_len, nbuf, sizeof(nbuf),
+				   &trunc))
+		return KS_MATCH_NONE;
+	if (trunc)
 		return KS_MATCH_NONE;
 
 	nlen = strlen(nbuf);
@@ -186,35 +205,38 @@ static int ks_match_slow(const unsigned char *enc, const char *name,
  * a symbol usually dies at the first or second character
  * undecidable cases go back to the full expansion
  * so the result never depends on this fast path */
-static int ks_match_fast(const unsigned char *enc, const char *name,
-			 size_t name_len)
+static int ks_match_fast(const unsigned char *enc, const unsigned short *ti,
+			 const unsigned char *tt, unsigned int tt_len,
+			 const char *name, size_t name_len)
 {
 	unsigned long tail = 0;
 	unsigned int len;
 	size_t pos = 0;
 	int skipped = 0, variant = 0;
 
-	if (name_len > 255)
+	if (name_len > KSYM_NAME_LEN - 1)
 		return KS_MATCH_UNKNOWN;
 
 	len = *enc++;
 	if (len & 0x80)
 		len = (len & 0x7F) | (*enc++ << 7);
-	if (len > 256U)
+	if (!len || len > KS_ENC_MAX)
 		return KS_MATCH_UNKNOWN;
 
 	for (unsigned int i = 0; i < len; i++) {
-		unsigned short to = ti_buf[*enc++];
+		unsigned short to = ti[*enc++];
 		const unsigned char *tp;
 
-		if (to >= KS_TT_SIZE)
+		if (to >= tt_len)
 			return KS_MATCH_UNKNOWN;
-		tp = tt_buf + to;
-		while (*tp) {
+		tp = tt + to;
+		for (;;) {
 			unsigned char ch;
 
-			if (tp - tt_buf >= KS_TT_SIZE)
+			if ((unsigned int)(tp - tt) >= tt_len)
 				return KS_MATCH_UNKNOWN;
+			if (!*tp)
+				break;
 			ch = *tp++;
 			if (!skipped) {
 				skipped = 1;
@@ -232,7 +254,7 @@ static int ks_match_fast(const unsigned char *enc, const char *name,
 				variant = 1;
 			}
 			tail = ((tail << 8) | ch) & 0x00ffffffffffffffULL;
-			if (++pos > 255)
+			if (++pos > KSYM_NAME_LEN - 1)
 				return KS_MATCH_UNKNOWN;
 		}
 	}
@@ -242,20 +264,22 @@ static int ks_match_fast(const unsigned char *enc, const char *name,
 	return tail == KS_CFI_TAIL ? KS_MATCH_CFI : KS_MATCH_VARIANT;
 }
 
-static int ks_match(const unsigned char *enc, const char *name,
-		    size_t name_len)
+static int ks_match(const unsigned char *enc, const unsigned short *ti,
+		    const unsigned char *tt, unsigned int tt_len,
+		    const char *name, size_t name_len)
 {
-	int kind = ks_match_fast(enc, name, name_len);
+	int kind = ks_match_fast(enc, ti, tt, tt_len, name, name_len);
 
 	if (kind == KS_MATCH_UNKNOWN)
-		kind = ks_match_slow(enc, name, name_len);
+		kind = ks_match_slow(enc, ti, tt, tt_len, name, name_len);
 	return kind;
 }
 #else
-static int ks_match(const unsigned char *enc, const char *name,
-		    size_t name_len)
+static int ks_match(const unsigned char *enc, const unsigned short *ti,
+		    const unsigned char *tt, unsigned int tt_len,
+		    const char *name, size_t name_len)
 {
-	return ks_match_slow(enc, name, name_len);
+	return ks_match_slow(enc, ti, tt, tt_len, name, name_len);
 }
 #endif
 
@@ -265,6 +289,9 @@ static int ks_match(const unsigned char *enc, const char *name,
  * otherwise the first match wins immediately */
 unsigned long kallrecon_find_variant(const char *name, int prefer_cfi_jt)
 {
+	const unsigned short *ti;
+	const unsigned char *tt;
+	unsigned int tt_len;
 	unsigned long match = 0;
 	struct slide_win w;
 	size_t name_len;
@@ -277,7 +304,7 @@ unsigned long kallrecon_find_variant(const char *name, int prefer_cfi_jt)
 	name_len = strlen(name);
 
 #ifdef KALLRECON_VARIANT_BISECT
-	if (ks_bisect_on && klseqs_addr) {
+	if (READ_ONCE(ks_bisect_on) && klseqs_addr) {
 		unsigned long bfirst, bcfi;
 
 		if (!ks_bisect_try(name, name_len, &bfirst, &bcfi)) {
@@ -290,8 +317,7 @@ unsigned long kallrecon_find_variant(const char *name, int prefer_cfi_jt)
 #endif
 
 	mutex_lock(&ks_linear_lock);
-	if (safe_read(ti_buf, (void *)klindex_addr, sizeof(ti_buf)) ||
-	    safe_read(tt_buf, (void *)kltable_addr, sizeof(tt_buf)))
+	if (!ks_token_cache_get(&ti, &tt, &tt_len))
 		goto out;
 	if (slide_init(&w, klnames_addr, KS_WIN_SIZE, KS_WIN_MARGIN))
 		goto out;
@@ -302,33 +328,23 @@ unsigned long kallrecon_find_variant(const char *name, int prefer_cfi_jt)
 		unsigned long addr;
 		int kind;
 
+		if (w.off >= w.valid)
+			goto window_end;
 		len = name_start[0];
 		if (len & 0x80) {
+			if (w.off + 2 > w.valid)
+				goto window_end;
 			len = (len & 0x7F) | (name_start[1] << 7);
 			hdr = 2;
 		}
 
-		if (len > 256U) {
-			if (ks_resync_marker(&w, &idx, idx + 1))
-				break;
-			retried = 0;
-			continue;
-		}
-
-		if (w.off + hdr + len > w.valid) {
-			if (!w.next && !retried &&
-			    !slide_advance(&w, (w.valid - w.off) + 4)) {
-				retried = 1;
-				continue;
-			}
-			if (ks_resync_marker(&w, &idx, idx + 1))
-				break;
-			retried = 0;
-			continue;
-		}
+		if (!len || len > KS_ENC_MAX)
+			goto resync;
+		if (w.off + hdr + len > w.valid)
+			goto window_end;
 		retried = 0;
 
-		kind = ks_match(name_start, name, name_len);
+		kind = ks_match(name_start, ti, tt, tt_len, name, name_len);
 		if (kind != KS_MATCH_NONE) {
 			addr = sym_addr(idx);
 			if (addr) {
@@ -344,13 +360,20 @@ unsigned long kallrecon_find_variant(const char *name, int prefer_cfi_jt)
 			}
 		}
 
-		if (slide_advance(&w, hdr + len)) {
-			if (ks_resync_marker(&w, &idx, idx + 1))
-				break;
-			retried = 0;
+		if (slide_next(&w, hdr + len))
+			goto resync;
+		idx++;
+		continue;
+window_end:
+		if (!w.next && !retried &&
+		    !slide_init(&w, slide_addr(&w), KS_WIN_SIZE, KS_WIN_MARGIN)) {
+			retried = 1;
 			continue;
 		}
-		idx++;
+resync:
+		if (ks_resync_marker(&w, &idx, idx + 1))
+			break;
+		retried = 0;
 	}
 
 out:

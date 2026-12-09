@@ -55,6 +55,11 @@ static int probe_kprobe(void)
 	}
 
 	unsigned long addr = kallsyms_name_to_addr("sprint_symbol");
+
+	if (!addr) {
+		kprobe_ok = -1;
+		return 0;
+	}
 	struct kprobe kp = {
 		.addr = (kprobe_opcode_t *)addr,
 		.flags = KPROBE_FLAG_DISABLED,
@@ -130,7 +135,7 @@ void verify_kallsyms(void)
 	 * opcode (or its ftrace poison) at lookup as an exact hit */
 	if (!match && lookup && test_addr == lookup + 4 &&
 	    !safe_read(&op, (void *)lookup, 4) &&
-	    (op == 0xFA1E0FF3U || op == 0x001F0F66U))
+	    (op == 0xFA1E0FF3U || op == 0x001F0F66U || op == 0xD6401F0FU))
 		match = 1;
 	pr_info("[kallrecon] verify: name->addr 0x%lx %s\n",
 		lookup, match ? "MATCH" : "MISMATCH");
@@ -139,18 +144,11 @@ void verify_kallsyms(void)
 
 void dump_kallsyms_layout(void)
 {
-	unsigned int num;
-
 	if (!kloffs_addr || !klnum_val) {
 		pr_info("[kallrecon] layout: insufficient data\n");
 		return;
 	}
 
-	if (klbase_addr > kloffs_addr)
-		num = (unsigned int)((klbase_addr - kloffs_addr) / 4);
-	else
-		num = klnum_val;
-
 	pr_info("[kallrecon] layout: %u symbols, %u markers\n",
-		num, (num + 255) / 256);
+		klnum_val, (klnum_val + 255) / 256);
 }

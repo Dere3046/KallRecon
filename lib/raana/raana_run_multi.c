@@ -6,6 +6,7 @@
  */
 
 #include <linux/kthread.h>
+#include <linux/sched/task.h>
 #include <linux/slab.h>
 #include <linux/cpumask.h>
 
@@ -15,14 +16,13 @@ static int raana_worker_thread(void *data)
 {
 	struct raana_worker *wk = data;
 
-	raana_token_worker(wk);
-	complete(&wk->done);
-	return 0;
+	return raana_token_worker(wk);
 }
 
 int raana_run(struct raana_ctx *ctx)
 {
 	struct raana_worker *wks;
+	struct task_struct *tsks[RAANA_MAX_WORKERS] = { NULL };
 	struct task_struct *tsk;
 	int n, i, started;
 
@@ -39,21 +39,24 @@ int raana_run(struct raana_ctx *ctx)
 	for (i = 0; i < n; i++) {
 		wks[i].ctx = ctx;
 		wks[i].id = i;
-		init_completion(&wks[i].done);
 	}
 
 	started = 0;
 	for (i = 0; i < n; i++) {
-		tsk = kthread_run(raana_worker_thread, &wks[i], "raana%d", i);
+		tsk = kthread_create(raana_worker_thread, &wks[i], "raana%d", i);
 		if (IS_ERR(tsk))
 			break;
-		started++;
+		get_task_struct(tsk);
+		tsks[started++] = tsk;
+		wake_up_process(tsk);
 	}
 
 	if (!started)
 		raana_token_worker(&wks[0]);
-	for (i = 0; i < started; i++)
-		wait_for_completion(&wks[i].done);
+	for (i = 0; i < started; i++) {
+		kthread_stop(tsks[i]);
+		put_task_struct(tsks[i]);
+	}
 
 	kfree(wks);
 	return ctx->nti != 0;

@@ -6,6 +6,7 @@
  */
 
 #include <linux/types.h>
+#include <linux/kernel.h>
 #include <linux/printk.h>
 #include <linux/string.h>
 #include <linux/build_bug.h>
@@ -38,6 +39,12 @@ static void slide_read(struct slide_win *w, unsigned long addr)
 
 	w->addr = addr;
 	w->off = 0;
+	if (addr > ULONG_MAX - (total - 1)) {
+		w->valid = 0;
+		w->next = addr;
+		memset(slide_buf, 0, total);
+		return;
+	}
 
 	if (!safe_read(slide_buf, (void *)addr, total)) {
 		w->valid = total;
@@ -47,9 +54,10 @@ static void slide_read(struct slide_win *w, unsigned long addr)
 
 	while (got < total) {
 		unsigned int n = total - got;
+		unsigned int page_rem = 0x1000U - ((addr + got) & 0xFFFU);
 
-		if (n > 0x1000)
-			n = 0x1000;
+		if (n > page_rem)
+			n = page_rem;
 		if (safe_read((unsigned char *)slide_buf + got,
 			      (void *)(addr + got), n))
 			break;
@@ -66,17 +74,29 @@ static void slide_read(struct slide_win *w, unsigned long addr)
  * KS_HOLE_MAX means there is nothing left to find */
 static int slide_load(struct slide_win *w, unsigned long addr)
 {
-	unsigned long cap = addr + KS_HOLE_MAX;
+	unsigned long skipped = 0;
 
 	slide_read(w, addr);
-	while (!w->valid && w->next && w->next < cap)
-		slide_read(w, w->next + 0x1000);
+	while (!w->valid && w->next && skipped < KS_HOLE_MAX) {
+		unsigned long next;
+
+		if (w->next > ULONG_MAX - 0x1000UL)
+			break;
+		next = (w->next + 0x1000UL) & ~0xFFFUL;
+		if (next - w->next > KS_HOLE_MAX - skipped)
+			break;
+		skipped += next - w->next;
+		slide_read(w, next);
+	}
 	return w->valid != 0;
 }
 
 int slide_init(struct slide_win *w, unsigned long pos,
 	       unsigned int chunksz, unsigned int margin)
 {
+	if (!w || !chunksz || chunksz > sizeof(slide_buf) ||
+	    margin > sizeof(slide_buf) - chunksz)
+		return -1;
 	w->chunksz = chunksz;
 	w->margin = margin;
 
@@ -94,16 +114,29 @@ int slide_init(struct slide_win *w, unsigned long pos,
 int slide_advance(struct slide_win *w, unsigned int n)
 {
 	unsigned long old_addr = w->addr;
+	unsigned long old_next = w->next;
 	unsigned int old_off = w->off;
+	unsigned int old_valid = w->valid;
 	unsigned int limit = w->next ? w->valid : w->chunksz;
+	unsigned long off = (unsigned long)w->off + n;
 	unsigned long cursor, new_addr;
 
-	w->off += n;
-	if (w->off < limit)
+	if (off > ULONG_MAX - w->addr)
+		return -1;
+	if (off < limit) {
+		w->off = off;
 		return 0;
+	}
 
-	cursor = w->addr + w->off;
-	new_addr = w->next ? w->next : (cursor - w->margin) & ~0xFFFULL;
+	cursor = w->addr + off;
+	if (w->next) {
+		new_addr = w->next;
+	} else {
+		new_addr = cursor > w->margin ?
+			(cursor - w->margin) & ~0xFFFULL : 0;
+		if (cursor - new_addr >= w->chunksz)
+			new_addr = cursor & ~0xFFFULL;
+	}
 
 	slide_dbg("slide cursor=0x%lx old=0x%lx new=0x%lx\n",
 		  cursor, w->addr, new_addr);
@@ -112,6 +145,8 @@ int slide_advance(struct slide_win *w, unsigned int n)
 		slide_dbg("slide FAIL read @ 0x%lx\n", new_addr);
 		w->addr = old_addr;
 		w->off = old_off;
+		w->valid = old_valid;
+		w->next = old_next;
 		return -1;
 	}
 

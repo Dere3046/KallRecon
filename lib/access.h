@@ -21,6 +21,7 @@
 extern int kl_addr_mode;
 
 int safe_read(void *dst, const void *src, size_t sz);
+int ks_sym_exact(const char *name);
 int ks_addr_try(unsigned long rb, u32 off, int *mode);
 
 #endif

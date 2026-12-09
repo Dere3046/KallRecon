@@ -11,6 +11,7 @@
 #include "dbg.h"
 
 MODULE_LICENSE("GPL");
+MODULE_DESCRIPTION("KallRecon test probe");
 
 static unsigned long offsets;
 static unsigned long base;
