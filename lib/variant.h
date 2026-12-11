@@ -10,6 +10,10 @@
 
 #include "core.h"
 
+#define KS_BISECT_CLUSTER_MAX	4096
+#define KS_CFI_TAIL		0x002e6366695f6a74ULL
+#define KS_CFI_TAIL_MASK	0x00ffffffffffffffULL
+
 unsigned long kallrecon_find_variant(const char *name, int prefer_cfi_jt);
 
 #ifdef KALLRECON_VARIANT_BISECT

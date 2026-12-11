@@ -10,8 +10,14 @@
 
 #include <linux/mutex.h>
 
-#define KS_TT_SIZE	2048
-#define KS_ENC_MAX	510
+#define KS_TT_SIZE		2048
+#define KS_ENC_MAX		510
+#define KS_HDR_LONG		0x80
+#define KS_HDR_MASK		0x7F
+#define KS_CLEANUP_PROBE	8192
+#define KS_EXPAND_PREFETCH	64
+#define KS_OFFSET_CHUNK		256
+#define KS_PROBE_NAME_MAX	256
 
 extern unsigned short ti_buf[256];
 extern unsigned char tt_buf[KS_TT_SIZE];

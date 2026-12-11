@@ -43,15 +43,19 @@ static void raana_ti_record(struct raana_ctx *ctx, unsigned long addr)
 	} else if (ctx->ceil && addr < ctx->ceil) {
 		int largest = 0;
 
-		for (i = 1; i < ctx->nti; i++)
-			if (ctx->ti_hits[i] > ctx->ti_hits[largest])
+		for (i = 1; i < ctx->nti; i++) {
+			if (ctx->ti_hits[i] > ctx->ti_hits[largest]) {
 				largest = i;
+			}
+		}
 		ctx->ti_hits[largest] = addr;
 	}
 	ctx->ceil = 0;
-	for (i = 0; i < ctx->nti; i++)
-		if (!ctx->ceil || ctx->ti_hits[i] < ctx->ceil)
+	for (i = 0; i < ctx->nti; i++) {
+		if (!ctx->ceil || ctx->ti_hits[i] < ctx->ceil) {
 			ctx->ceil = ctx->ti_hits[i];
+		}
+	}
 	spin_unlock(&ctx->lock);
 }
 
@@ -62,8 +66,7 @@ static void raana_stop_set(struct raana_ctx *ctx)
 	spin_unlock(&ctx->lock);
 }
 
-/* probe one word per page a page is fully readable once its first
- * word reads back returns the first unreadable page start */
+/* probe one word per page returns first unreadable page start */
 static unsigned long raana_probe(unsigned long addr, unsigned long end)
 {
 	unsigned char tmp[8];
@@ -71,12 +74,15 @@ static unsigned long raana_probe(unsigned long addr, unsigned long end)
 	unsigned int n = 0;
 
 	while (pos < end) {
-		if (safe_read(tmp, (void *)pos, sizeof(tmp)))
+		if (safe_read(tmp, (void *)pos, sizeof(tmp))) {
 			break;
-		if (((++n) & 0xFF) == 0 && kr_timeout_hit())
+		}
+		if (((++n) & RAANA_PROBE_TMO_MASK) == 0 && kr_timeout_hit()) {
 			break;
-		if (pos > ULONG_MAX - PAGE_SIZE)
+		}
+		if (pos > ULONG_MAX - PAGE_SIZE) {
 			return end;
+		}
 		pos = (pos + PAGE_SIZE) & PAGE_MASK;
 	}
 	return pos;
@@ -90,10 +96,13 @@ static int raana_ti_cand(struct raana_ctx *ctx, unsigned long base,
 		unsigned long o = base + (__builtin_ctzll(z) >> 3) - 1;
 
 		z &= z - 1;
-		if (o >= scan_end || o + 512 < o || o + 512 > readable)
+		if (o >= scan_end || o + KS_TI_BYTES < o ||
+		    o + KS_TI_BYTES > readable) {
 			continue;
-		if (*(unsigned short *)(o + 2) == 0)
+		}
+		if (*(unsigned short *)(o + 2) == 0) {
 			continue;
+		}
 		if (kr_check_ti_strong((unsigned short *)o)) {
 			raana_ti_record(ctx, o);
 			return 1;
@@ -116,20 +125,22 @@ static int raana_token_window(struct raana_ctx *ctx, unsigned long addr)
 			*(const u64 *)(pos + 8));
 
 		if (raana_ti_cand(ctx, pos, z0, scan_end, readable) ||
-		    raana_ti_cand(ctx, pos + 8, z1, scan_end, readable))
+		    raana_ti_cand(ctx, pos + 8, z1, scan_end, readable)) {
 			return 1;
+		}
 		pos += 16;
 	}
 	while (pos + 8 <= scan_end) {
 		u64 z = raana_zero16(
 			*(const u64 *)pos);
 
-		if (raana_ti_cand(ctx, pos, z, scan_end, readable))
+		if (raana_ti_cand(ctx, pos, z, scan_end, readable)) {
 			return 1;
+		}
 		pos += 8;
 	}
 	while (pos + 2 <= scan_end) {
-		if (pos + 512 >= pos && pos + 512 <= readable &&
+		if (pos + KS_TI_BYTES >= pos && pos + KS_TI_BYTES <= readable &&
 		    *(unsigned short *)pos == 0 &&
 		    *(unsigned short *)(pos + 2) != 0 &&
 		    kr_check_ti_strong((unsigned short *)pos)) {
@@ -145,12 +156,14 @@ static unsigned long raana_chunk_addr(struct raana_ctx *ctx, int idx)
 {
 	int pri = ctx->pri_cnt;
 
-	if (idx < pri)
+	if (idx < pri) {
 		return ctx->start + (unsigned long)(ctx->pri_idx + idx) *
 			KS_WIN_SIZE;
+	}
 	idx -= pri;
-	if (idx < ctx->pri_idx)
+	if (idx < ctx->pri_idx) {
 		return ctx->start + (unsigned long)idx * KS_WIN_SIZE;
+	}
 	idx -= ctx->pri_idx;
 	return ctx->start + (unsigned long)(ctx->pri_idx + pri + idx) *
 		KS_WIN_SIZE;
@@ -169,15 +182,16 @@ int raana_token_worker(struct raana_worker *wk)
 		stop = ctx->stop;
 		ceil = ctx->ceil;
 		spin_unlock(&ctx->lock);
-		if (stop)
+		if (stop || idx >= ctx->nchunks) {
 			break;
-		if (idx >= ctx->nchunks)
-			break;
+		}
 		addr = raana_chunk_addr(ctx, idx);
-		if (ceil && addr > ceil)
+		if (ceil && addr > ceil) {
 			continue;
-		if (raana_token_window(ctx, addr))
+		}
+		if (raana_token_window(ctx, addr)) {
 			continue;
+		}
 		if (kr_timeout_hit()) {
 			raana_stop_set(ctx);
 			break;
@@ -186,8 +200,6 @@ int raana_token_worker(struct raana_worker *wk)
 	return 0;
 }
 
-/* find the next zero dword at or after *pos advances *pos when idle
- * returns 1 on a hit 0 at the end and -1 on timeout */
 static int raana_r2_idle(unsigned long *pos, unsigned long scan_end,
 			 unsigned long *out)
 {
@@ -220,8 +232,9 @@ static int raana_r2_idle(unsigned long *pos, unsigned long scan_end,
 			}
 		}
 		p += 16;
-		if (((++n) & 0x3FF) == 0 && kr_timeout_hit())
+		if (((++n) & KS_TIMEOUT_STRIDE) == 0 && kr_timeout_hit()) {
 			return -1;
+		}
 	}
 	while (p + 8 <= scan_end) {
 		u64 z = raana_zero32(
@@ -246,23 +259,6 @@ static int raana_r2_idle(unsigned long *pos, unsigned long scan_end,
 	return 0;
 }
 
-static int raana_r2_close(struct raana_run *r, unsigned long *best_cand,
-			  int *best_len, unsigned long *hc, int *hl,
-			  int confirm)
-{
-	int len = r->len;
-	int ok = 0;
-
-	if (len >= KS_RUN_MIN && (confirm || len > *best_len) &&
-	    kr_commit_offsets(r->cand, len, r->prev, best_cand, best_len)) {
-		*hc = r->cand;
-		*hl = *best_len;
-		ok = 1;
-	}
-	r->active = 0;
-	return ok;
-}
-
 static int raana_r2_scan(struct raana_ctx *ctx, unsigned long start,
 			 unsigned long end, int *stop, unsigned long confirm,
 			 int clen);
@@ -270,8 +266,6 @@ static int raana_r3_scan(struct raana_ctx *ctx, unsigned long start,
 			 unsigned long end, int *stop, unsigned long confirm,
 			 int clen);
 
-/* second independent derivation of a verified candidate over its own
- * span the same run machine must close the same run again */
 static int raana_confirm(struct raana_ctx *ctx, unsigned long cand, int len,
 			 int selfrel)
 {
@@ -280,8 +274,9 @@ static int raana_confirm(struct raana_ctx *ctx, unsigned long cand, int len,
 	unsigned long end = cand + (unsigned long)len * 4 + RAANA_CROSS_PAD;
 	int stop = 0;
 
-	if (selfrel)
+	if (selfrel) {
 		return raana_r3_scan(ctx, start, end, &stop, cand, len);
+	}
 	return raana_r2_scan(ctx, start, end, &stop, cand, len);
 }
 
@@ -303,6 +298,79 @@ static int raana_hit_stop(struct raana_ctx *ctx, unsigned long hc, int hl,
 	return 0;
 }
 
+static int raana_finish_run(struct raana_ctx *ctx, struct raana_run *r,
+			    unsigned long *best_cand, int *best_len,
+			    int selfrel, unsigned long confirm, int clen,
+			    int *stop, int *hit)
+{
+	int len = r->len;
+	int ok = 0;
+	unsigned long hc = 0;
+	int hl = 0;
+
+	if (len >= KS_RUN_MIN && (confirm || len > *best_len)) {
+		if (selfrel) {
+			ok = kr_commit_selfrel(r->cand, len, best_cand,
+					       best_len);
+		} else {
+			ok = kr_commit_offsets(r->cand, len, r->prev,
+					       best_cand, best_len);
+		}
+		if (ok) {
+			hc = r->cand;
+			hl = *best_len;
+		}
+	}
+	r->active = 0;
+	if (!ok) {
+		return 0;
+	}
+	if (confirm) {
+		if (hc == confirm && hl - clen <= RAANA_CONFIRM_SLOP &&
+		    clen - hl <= RAANA_CONFIRM_SLOP) {
+			*hit = 1;
+			return 1;
+		}
+		return 0;
+	}
+	if (raana_hit_stop(ctx, hc, hl, selfrel)) {
+		*stop = 1;
+		*hit = 1;
+		return 1;
+	}
+	*best_cand = 0;
+	*best_len = 0;
+	return 0;
+}
+
+static int raana_skip_hole(unsigned long *pos_io, unsigned long end, int *stop)
+{
+	unsigned long pos = *pos_io;
+	unsigned char c;
+	unsigned long next;
+
+	while (pos < end) {
+		if (!safe_read(&c, (void *)pos, 1)) {
+			*pos_io = pos;
+			return 1;
+		}
+		if (kr_timeout_hit()) {
+			*stop = 1;
+			return 0;
+		}
+		if (pos > ULONG_MAX - PAGE_SIZE) {
+			return 0;
+		}
+		next = (pos + PAGE_SIZE) & PAGE_MASK;
+		if (next <= pos) {
+			return 0;
+		}
+		pos = next;
+	}
+	*pos_io = pos;
+	return 0;
+}
+
 static int raana_r2_scan(struct raana_ctx *ctx, unsigned long start,
 			 unsigned long end, int *stop, unsigned long confirm,
 			 int clen)
@@ -312,10 +380,12 @@ static int raana_r2_scan(struct raana_ctx *ctx, unsigned long start,
 	int best_len = 0;
 	unsigned int m = 0;
 	unsigned long pos;
+	int hit = 0;
 
 	start &= ~KS_PAGE_MASK;
-	if (!confirm)
+	if (!confirm) {
 		end = (end + KS_PAGE_MASK) & ~KS_PAGE_MASK;
+	}
 	pos = start;
 
 	while (pos < end) {
@@ -329,7 +399,8 @@ static int raana_r2_scan(struct raana_ctx *ctx, unsigned long start,
 		while (pos + 4 <= scan_end) {
 			unsigned int v;
 
-			if (((++m) & 0x3FF) == 0 && kr_timeout_hit()) {
+			if (((++m) & KS_TIMEOUT_STRIDE) == 0 &&
+			    kr_timeout_hit()) {
 				*stop = 1;
 				return 0;
 			}
@@ -341,8 +412,9 @@ static int raana_r2_scan(struct raana_ctx *ctx, unsigned long start,
 					*stop = 1;
 					return 0;
 				}
-				if (!rc)
+				if (!rc) {
 					break;
+				}
 				r.active = 1;
 				r.cand = o;
 				r.prev = 0;
@@ -353,22 +425,10 @@ static int raana_r2_scan(struct raana_ctx *ctx, unsigned long start,
 			}
 			v = *(unsigned int *)pos;
 			if ((int)v < r.prev) {
-				unsigned long hc;
-				int hl;
-
-				if (raana_r2_close(&r, &best_cand, &best_len,
-						   &hc, &hl, !!confirm)) {
-					if (confirm) {
-						if (hc == confirm && hl - clen <= 1 &&
-						    clen - hl <= 1)
-							return 1;
-					} else if (raana_hit_stop(ctx, hc, hl, 0)) {
-						*stop = 1;
-						return 1;
-					} else {
-						best_cand = 0;
-						best_len = 0;
-					}
+				if (raana_finish_run(ctx, &r, &best_cand,
+						     &best_len, 0, confirm,
+						     clen, stop, &hit)) {
+					return hit;
 				}
 				if (!v) {
 					r.active = 1;
@@ -385,44 +445,17 @@ static int raana_r2_scan(struct raana_ctx *ctx, unsigned long start,
 			pos += 4;
 		}
 
-		if (r.active) {
-			unsigned long hc;
-			int hl;
-
-			if (raana_r2_close(&r, &best_cand, &best_len, &hc, &hl,
-					   !!confirm)) {
-				if (confirm) {
-					if (hc == confirm && hl - clen <= 1 &&
-					    clen - hl <= 1)
-						return 1;
-				} else if (raana_hit_stop(ctx, hc, hl, 0)) {
-					*stop = 1;
-					return 1;
-				} else {
-					best_cand = 0;
-					best_len = 0;
-				}
-			}
+		if (r.active &&
+		    raana_finish_run(ctx, &r, &best_cand, &best_len, 0,
+				     confirm, clen, stop, &hit)) {
+			return hit;
 		}
-		if (scan_end >= end)
+		if (scan_end >= end) {
 			break;
+		}
 		pos = scan_end;
-		while (pos < end) {
-			unsigned char c;
-			unsigned long next;
-
-			if (!safe_read(&c, (void *)pos, 1))
-				break;
-			if (kr_timeout_hit()) {
-				*stop = 1;
-				return 0;
-			}
-			if (pos > ULONG_MAX - PAGE_SIZE)
-				return confirm ? 0 : ctx->hit_ok;
-			next = (pos + PAGE_SIZE) & PAGE_MASK;
-			if (next <= pos)
-				return confirm ? 0 : ctx->hit_ok;
-			pos = next;
+		if (!raana_skip_hole(&pos, end, stop)) {
+			break;
 		}
 	}
 	return confirm ? 0 : ctx->hit_ok;
@@ -434,24 +467,6 @@ static int raana_r2_seg(struct raana_ctx *ctx, unsigned long start,
 	return raana_r2_scan(ctx, start, end, stop, 0, 0);
 }
 
-static int raana_r3_close(struct raana_run *r, unsigned long *best_cand,
-			  int *best_len, unsigned long *hc, int *hl,
-			  int confirm)
-{
-	int ok = 0;
-
-	if (r->len >= KS_RUN_MIN && (confirm || r->len > *best_len) &&
-	    kr_commit_selfrel(r->cand, r->len, best_cand, best_len)) {
-		*hc = r->cand;
-		*hl = *best_len;
-		ok = 1;
-	}
-	r->active = 0;
-	return ok;
-}
-
-/* self relative layout v3 the run ascends within a four byte
- * tolerance and starts on any negative dword */
 static int raana_r3_scan(struct raana_ctx *ctx, unsigned long start,
 			 unsigned long end, int *stop, unsigned long confirm,
 			 int clen)
@@ -461,10 +476,12 @@ static int raana_r3_scan(struct raana_ctx *ctx, unsigned long start,
 	int best_len = 0;
 	unsigned int m = 0;
 	unsigned long pos;
+	int hit = 0;
 
 	start &= ~KS_PAGE_MASK;
-	if (!confirm)
+	if (!confirm) {
 		end = (end + KS_PAGE_MASK) & ~KS_PAGE_MASK;
+	}
 	pos = start;
 
 	while (pos < end) {
@@ -478,11 +495,12 @@ static int raana_r3_scan(struct raana_ctx *ctx, unsigned long start,
 		while (pos + 8 <= scan_end && !r.active) {
 			u64 w = *(const u64 *)pos;
 
-			if (((++m) & 0x3FF) == 0 && kr_timeout_hit()) {
+			if (((++m) & KS_TIMEOUT_STRIDE) == 0 &&
+			    kr_timeout_hit()) {
 				*stop = 1;
 				return 0;
 			}
-			if (!(w & 0x8000000080000000ULL)) {
+			if (!(w & RAANA_SELFREL_SIGN_MASK)) {
 				pos += 8;
 				continue;
 			}
@@ -491,31 +509,19 @@ static int raana_r3_scan(struct raana_ctx *ctx, unsigned long start,
 		while (pos + 4 <= scan_end) {
 			unsigned int v = *(unsigned int *)pos;
 
-			if (((++m) & 0x3FF) == 0 && kr_timeout_hit()) {
+			if (((++m) & KS_TIMEOUT_STRIDE) == 0 &&
+			    kr_timeout_hit()) {
 				*stop = 1;
 				return 0;
 			}
 			if (r.active) {
 				if ((s64)(s32)v < (s64)r.prev - 4) {
-					unsigned long hc;
-					int hl;
-
-					if (raana_r3_close(&r, &best_cand,
-							   &best_len, &hc, &hl,
-							   !!confirm)) {
-						if (confirm) {
-							if (hc == confirm &&
-							    hl - clen <= 1 &&
-							    clen - hl <= 1)
-								return 1;
-						} else if (raana_hit_stop(ctx, hc,
-									  hl, 1)) {
-							*stop = 1;
-							return 1;
-						} else {
-							best_cand = 0;
-							best_len = 0;
-						}
+					if (raana_finish_run(ctx, &r,
+							     &best_cand,
+							     &best_len, 1,
+							     confirm, clen,
+							     stop, &hit)) {
+						return hit;
 					}
 					if ((s32)v < 0) {
 						r.active = 1;
@@ -536,44 +542,17 @@ static int raana_r3_scan(struct raana_ctx *ctx, unsigned long start,
 			pos += 4;
 		}
 
-		if (r.active) {
-			unsigned long hc;
-			int hl;
-
-			if (raana_r3_close(&r, &best_cand, &best_len, &hc, &hl,
-					   !!confirm)) {
-				if (confirm) {
-					if (hc == confirm && hl - clen <= 1 &&
-					    clen - hl <= 1)
-						return 1;
-				} else if (raana_hit_stop(ctx, hc, hl, 1)) {
-					*stop = 1;
-					return 1;
-				} else {
-					best_cand = 0;
-					best_len = 0;
-				}
-			}
+		if (r.active &&
+		    raana_finish_run(ctx, &r, &best_cand, &best_len, 1,
+				     confirm, clen, stop, &hit)) {
+			return hit;
 		}
-		if (scan_end >= end)
+		if (scan_end >= end) {
 			break;
+		}
 		pos = scan_end;
-		while (pos < end) {
-			unsigned char c;
-			unsigned long next;
-
-			if (!safe_read(&c, (void *)pos, 1))
-				break;
-			if (kr_timeout_hit()) {
-				*stop = 1;
-				return 0;
-			}
-			if (pos > ULONG_MAX - PAGE_SIZE)
-				return confirm ? 0 : ctx->hit_ok;
-			next = (pos + PAGE_SIZE) & PAGE_MASK;
-			if (next <= pos)
-				return confirm ? 0 : ctx->hit_ok;
-			pos = next;
+		if (!raana_skip_hole(&pos, end, stop)) {
+			break;
 		}
 	}
 	return confirm ? 0 : ctx->hit_ok;
@@ -597,13 +576,13 @@ static void raana_segments(struct raana_ctx *ctx, unsigned long sw,
 
 		pl &= ~KS_PAGE_MASK;
 		if (ph > pl) {
-			/* one boundary only the priority part runs to the
-			 * sweep end so runs starting inside it complete */
 			seg(ctx, pl, se, stop);
-			if (*stop)
+			if (*stop) {
 				return;
-			if (pl > sw)
+			}
+			if (pl > sw) {
 				seg(ctx, sw, pl, stop);
+			}
 			return;
 		}
 	}
@@ -619,7 +598,8 @@ void raana_offsets_phase(struct raana_ctx *ctx, unsigned long ti,
 	kr_scan_bounds(kltable, ti, ctx->sback, ctx->sfwd, &sw, &se);
 
 	raana_segments(ctx, sw, se, &stop, raana_r2_seg);
-	if (stop || ctx->hit_ok)
+	if (stop || ctx->hit_ok) {
 		return;
+	}
 	raana_segments(ctx, sw, se, &stop, raana_r3_seg);
 }

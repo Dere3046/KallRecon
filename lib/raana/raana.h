@@ -10,7 +10,6 @@
 
 #include <linux/types.h>
 #include <linux/spinlock.h>
-#include <linux/completion.h>
 
 #include "../slide.h"
 #include "../discover.h"
@@ -19,6 +18,9 @@
 #define RAANA_TOKEN_RANGE	(32UL * 1024 * 1024)
 #define RAANA_MAX_TI		4
 #define RAANA_CROSS_PAD		0x1000
+#define RAANA_PROBE_TMO_MASK	0xFFU
+#define RAANA_SELFREL_SIGN_MASK	0x8000000080000000ULL
+#define RAANA_CONFIRM_SLOP	1
 
 struct raana_ctx {
 	unsigned long start;
@@ -46,7 +48,6 @@ struct raana_ctx {
 struct raana_worker {
 	struct raana_ctx *ctx;
 	int id;
-	struct completion done;
 };
 
 struct kallrecon_hint;

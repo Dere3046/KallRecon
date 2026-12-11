@@ -25,24 +25,26 @@ int ks_sym_exact(const char *name)
 {
 	const char *p;
 
-	if (!name || (name[0] == '0' && name[1] == 'x'))
+	if (!name || (name[0] == '0' && name[1] == 'x')) {
 		return 0;
+	}
 	p = strrchr(name, '+');
-	if (!p)
+	if (!p) {
 		return 0;
+	}
 	return !strncmp(p, "+0x0/", 5) || !strncmp(p, "+0/", 3);
 }
 
-/* empirically pick the address formula: try candidates in priority
- * order, the first one resolving to a real symbol wins. entries sampled
- * by the caller must sit inside [_stext, _end): head.text (arm64) and
- * the percpu block (x86) resolve to hex under every formula */
+/* empirically pick the address formula first real symbol wins
+ * callers must sample inside _stext to _end
+ */
 int ks_addr_try(unsigned long rb, u32 off, int *mode)
 {
 	char name[KSYM_SYMBOL_LEN];
 
-	if (!rb)
+	if (!rb) {
 		return 0;
+	}
 #ifdef CONFIG_X86_64
 	{
 		s32 so = (s32)off;

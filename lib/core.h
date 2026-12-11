@@ -10,6 +10,16 @@
 
 #include <linux/types.h>
 
+#define KS_PAGE_SIZE		0x1000UL
+#define KS_PAGE_MASK		0xFFFULL
+#define KS_2M_MASK		0x1FFFFFULL
+#define KS_ALIGN4_MASK		3ULL
+#define KS_ALIGN8_MASK		7ULL
+#define KS_TI_ENTRIES		256
+#define KS_TI_BYTES		(KS_TI_ENTRIES * sizeof(unsigned short))
+#define KS_MARKER_STEP		256
+#define KS_TIMEOUT_STRIDE	0x3FFU
+
 int safe_read(void *dst, const void *src, size_t sz);
 
 unsigned long kr_get_sprint_addr(void);

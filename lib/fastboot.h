@@ -15,6 +15,8 @@
 #define KALLRECON_FAST_BOOT_ALL 0
 #endif
 
+#define KS_FASTBOOT_MAX_STEPS	200000
+
 unsigned long fast_find_klp(void);
 #endif
 

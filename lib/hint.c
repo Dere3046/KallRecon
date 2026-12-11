@@ -33,15 +33,16 @@ int kallrecon_supply(const struct kallrecon_hint *hint)
 {
 	unsigned long flags;
 
-	if (!hint)
+	if (!hint) {
 		return -EINVAL;
+	}
 	spin_lock_irqsave(&kr_hint_lock, flags);
 	kr_hint_pending = *hint;
 	spin_unlock_irqrestore(&kr_hint_lock, flags);
 	return 0;
 }
 
-/* discovery holds ks_linear_lock until every hint reader has finished */
+/* discovery holds ks_linear_lock across hint reads */
 void kr_hint_latch(void)
 {
 	unsigned long flags;
@@ -86,8 +87,9 @@ void kr_timeout_arm(unsigned int ms)
 
 int kr_timeout_hit(void)
 {
-	if (!READ_ONCE(kr_timeout_on))
+	if (!READ_ONCE(kr_timeout_on)) {
 		return 0;
+	}
 	if (time_after(jiffies, READ_ONCE(kr_deadline))) {
 		kr_fail_set(KALLRECON_TIMEOUT);
 		return 1;
@@ -97,8 +99,9 @@ int kr_timeout_hit(void)
 
 void kallrecon_layout_get(struct kallrecon_layout *out)
 {
-	if (!out)
+	if (!out) {
 		return;
+	}
 	memset(out, 0, sizeof(*out));
 	out->layout = kl_layout;
 	out->kernel_base = kernel_base;

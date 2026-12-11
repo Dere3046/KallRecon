@@ -46,6 +46,11 @@ static int call_sno(sno_t fn, char *buf, unsigned long addr)
 
 static int probe_kprobe(void)
 {
+	unsigned long addr;
+	struct kprobe kp = {
+		.flags = KPROBE_FLAG_DISABLED,
+	};
+
 	reg_kp = (reg_kp_t)kallsyms_name_to_addr("register_kprobe");
 	unreg_kp = (unreg_kp_t)kallsyms_name_to_addr("unregister_kprobe");
 
@@ -54,16 +59,12 @@ static int probe_kprobe(void)
 		return 0;
 	}
 
-	unsigned long addr = kallsyms_name_to_addr("sprint_symbol");
-
+	addr = kallsyms_name_to_addr("sprint_symbol");
 	if (!addr) {
 		kprobe_ok = -1;
 		return 0;
 	}
-	struct kprobe kp = {
-		.addr = (kprobe_opcode_t *)addr,
-		.flags = KPROBE_FLAG_DISABLED,
-	};
+	kp.addr = (kprobe_opcode_t *)addr;
 	if (call_reg_kp(reg_kp, &kp) < 0) {
 		kprobe_ok = -1;
 		return 0;
@@ -75,30 +76,39 @@ static int probe_kprobe(void)
 
 static unsigned long resolve_addr(const char *name)
 {
-	if (kprobe_ok == 0)
-		probe_kprobe();
-	if (kprobe_ok < 0)
-		return 0;
-
-	unsigned long addr = kallsyms_name_to_addr(name);
-	if (!addr)
-		return 0;
-
+	unsigned long addr, ret;
 	struct kprobe kp = {
-		.addr = (kprobe_opcode_t *)addr,
 		.flags = KPROBE_FLAG_DISABLED,
 	};
-	if (call_reg_kp(reg_kp, &kp) < 0)
+
+	if (kprobe_ok == 0) {
+		probe_kprobe();
+	}
+	if (kprobe_ok < 0) {
 		return 0;
-	unsigned long ret = (unsigned long)kp.addr;
+	}
+
+	addr = kallsyms_name_to_addr(name);
+	if (!addr) {
+		return 0;
+	}
+
+	kp.addr = (kprobe_opcode_t *)addr;
+	if (call_reg_kp(reg_kp, &kp) < 0) {
+		return 0;
+	}
+	ret = (unsigned long)kp.addr;
 	call_unreg_kp(unreg_kp, &kp);
 	return ret;
 }
 
 void verify_kallsyms(void)
 {
-	unsigned long test_addr;
+	unsigned long test_addr, lookup;
 	char truth[256], our[256];
+	sno_t sno;
+	unsigned int op;
+	int idx, match;
 
 	test_addr = resolve_addr("kallsyms_lookup_name");
 	if (!test_addr) {
@@ -114,32 +124,29 @@ void verify_kallsyms(void)
 
 	pr_info("[kallrecon] verify: bootstrapping...\n");
 
-	sno_t sno = (sno_t)kallsyms_name_to_addr("sprint_symbol_no_offset");
-	if (sno)
+	sno = (sno_t)kallsyms_name_to_addr("sprint_symbol_no_offset");
+	if (sno) {
 		call_sno(sno, truth, test_addr);
-	else
+	} else {
 		strcpy(truth, "(no sprint_symbol_no_offset)");
+	}
 
-	int idx = sym_name_at(test_addr, our, sizeof(our));
+	idx = sym_name_at(test_addr, our, sizeof(our));
 	pr_info("[kallrecon] verify: addr->name [%d] '%s' %s\n", idx,
 		our, strcmp(truth, our) == 0 ? "MATCH" : "MISMATCH");
 
-	unsigned long lookup = kallsyms_name_to_addr("kallsyms_lookup_name");
-	unsigned int op;
-	int match = lookup == test_addr;
+	lookup = kallsyms_name_to_addr("kallsyms_lookup_name");
+	match = lookup == test_addr;
 
-	/* x86 IBT: register_kprobe() lands4 bytes past the symbol
-	 * start when the function opens with ENDBR64
-	 * (arch_adjust_kprobe_addr), while sprint_symbol_no_offset
-	 * reports the plain name; accept lookup+4 with an ENDBR64
-	 * opcode (or its ftrace poison) at lookup as an exact hit */
+	/* x86 IBT kprobe lands 4 bytes past symbol start */
 	if (!match && lookup && test_addr == lookup + 4 &&
 	    !safe_read(&op, (void *)lookup, 4) &&
-	    (op == 0xFA1E0FF3U || op == 0x001F0F66U || op == 0xD6401F0FU))
+	    (op == X86_ENDBR64_OP || op == X86_ENDBR64_NOP ||
+	     op == X86_ENDBR64_POISON)) {
 		match = 1;
+	}
 	pr_info("[kallrecon] verify: name->addr 0x%lx %s\n",
 		lookup, match ? "MATCH" : "MISMATCH");
-
 }
 
 void dump_kallsyms_layout(void)
@@ -150,5 +157,5 @@ void dump_kallsyms_layout(void)
 	}
 
 	pr_info("[kallrecon] layout: %u symbols, %u markers\n",
-		klnum_val, (klnum_val + 255) / 256);
+		klnum_val, (klnum_val + KS_MARKER_STEP - 1) / KS_MARKER_STEP);
 }

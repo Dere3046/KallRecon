@@ -19,19 +19,12 @@
 #define slide_dbg(fmt, ...) do { if (0) pr_info("[slide] " fmt, ##__VA_ARGS__); } while (0)
 #endif
 
-#define SLIDE_BUF_WORDS (18 * 1024)
 unsigned int slide_buf[SLIDE_BUF_WORDS];
 
-/*
- * The window reads chunksz + margin bytes, and check_ti_strong() reads
- * 256 u16 past slide_ptr() at any offset inside the window.
- */
 static_assert(sizeof(slide_buf) >= KS_WIN_SIZE + KS_WIN_MARGIN);
-static_assert(KS_WIN_MARGIN >= 256 * sizeof(unsigned short));
+static_assert(KS_WIN_MARGIN >= KS_TI_BYTES);
 
-/* load one window at addr: try the whole read first, on failure fall
- * back to page by page so the readable prefix is still salvaged; the
- * unreadable tail is zeroed and next records where it starts */
+/* try full read then page by page fallback */
 static void slide_read(struct slide_win *w, unsigned long addr)
 {
 	unsigned int total = w->chunksz + w->margin;
@@ -54,37 +47,40 @@ static void slide_read(struct slide_win *w, unsigned long addr)
 
 	while (got < total) {
 		unsigned int n = total - got;
-		unsigned int page_rem = 0x1000U - ((addr + got) & 0xFFFU);
+		unsigned int page_rem = KS_PAGE_SIZE -
+			((addr + got) & KS_PAGE_MASK);
 
-		if (n > page_rem)
+		if (n > page_rem) {
 			n = page_rem;
+		}
 		if (safe_read((unsigned char *)slide_buf + got,
-			      (void *)(addr + got), n))
+			      (void *)(addr + got), n)) {
 			break;
+		}
 		got += n;
 	}
 	w->valid = got;
 	w->next = got < total ? addr + got : 0;
-	if (got < total)
+	if (got < total) {
 		memset((unsigned char *)slide_buf + got, 0, total - got);
+	}
 }
 
-/* load a window, walking forward page by page while it starts inside
- * a hole. kallsyms tables live in the kernel image, so a gap beyond
- * KS_HOLE_MAX means there is nothing left to find */
+/* step past holes up to KS_HOLE_MAX */
 static int slide_load(struct slide_win *w, unsigned long addr)
 {
 	unsigned long skipped = 0;
+	unsigned long next;
 
 	slide_read(w, addr);
 	while (!w->valid && w->next && skipped < KS_HOLE_MAX) {
-		unsigned long next;
-
-		if (w->next > ULONG_MAX - 0x1000UL)
+		if (w->next > ULONG_MAX - KS_PAGE_SIZE) {
 			break;
-		next = (w->next + 0x1000UL) & ~0xFFFUL;
-		if (next - w->next > KS_HOLE_MAX - skipped)
+		}
+		next = (w->next + KS_PAGE_SIZE) & ~KS_PAGE_MASK;
+		if (next - w->next > KS_HOLE_MAX - skipped) {
 			break;
+		}
 		skipped += next - w->next;
 		slide_read(w, next);
 	}
@@ -95,8 +91,9 @@ int slide_init(struct slide_win *w, unsigned long pos,
 	       unsigned int chunksz, unsigned int margin)
 {
 	if (!w || !chunksz || chunksz > sizeof(slide_buf) ||
-	    margin > sizeof(slide_buf) - chunksz)
+	    margin > sizeof(slide_buf) - chunksz) {
 		return -1;
+	}
 	w->chunksz = chunksz;
 	w->margin = margin;
 
@@ -121,8 +118,9 @@ int slide_advance(struct slide_win *w, unsigned int n)
 	unsigned long off = (unsigned long)w->off + n;
 	unsigned long cursor, new_addr;
 
-	if (off > ULONG_MAX - w->addr)
+	if (off > ULONG_MAX - w->addr) {
 		return -1;
+	}
 	if (off < limit) {
 		w->off = off;
 		return 0;
@@ -133,9 +131,10 @@ int slide_advance(struct slide_win *w, unsigned int n)
 		new_addr = w->next;
 	} else {
 		new_addr = cursor > w->margin ?
-			(cursor - w->margin) & ~0xFFFULL : 0;
-		if (cursor - new_addr >= w->chunksz)
-			new_addr = cursor & ~0xFFFULL;
+			(cursor - w->margin) & ~KS_PAGE_MASK : 0;
+		if (cursor - new_addr >= w->chunksz) {
+			new_addr = cursor & ~KS_PAGE_MASK;
+		}
 	}
 
 	slide_dbg("slide cursor=0x%lx old=0x%lx new=0x%lx\n",
@@ -150,12 +149,11 @@ int slide_advance(struct slide_win *w, unsigned int n)
 		return -1;
 	}
 
-	/* a regular slide keeps the cursor position (margin overlap),
-	 * a window loaded after a hole is searched from its head */
-	if (cursor >= w->addr && cursor - w->addr < w->valid)
+	if (cursor >= w->addr && cursor - w->addr < w->valid) {
 		w->off = cursor - w->addr;
-	else
+	} else {
 		w->off = 0;
+	}
 
 	slide_dbg("slide ok addr=0x%lx valid=%u next=0x%lx off=%u\n",
 		  w->addr, w->valid, w->next, w->off);

@@ -40,8 +40,9 @@ int kr_raana_discover(void)
 #ifdef KALLRECON_SCAN_RANGE
 	ctx.rlo = h->scan.lo;
 	ctx.rhi = h->scan.hi;
-	if (ctx.rlo && ctx.rhi > ctx.rlo)
+	if (ctx.rlo && ctx.rhi > ctx.rlo) {
 		ctx.range_active = 1;
+	}
 #endif
 	if (ctx.range_active) {
 		unsigned long lo = ctx.rlo > ctx.start ? ctx.rlo : ctx.start;
@@ -57,7 +58,7 @@ int kr_raana_discover(void)
 	}
 
 	if (h->token_index) {
-		unsigned short tibuf[256];
+		unsigned short tibuf[KS_TI_ENTRIES];
 
 		if (safe_read(tibuf, (void *)h->token_index, sizeof(tibuf)) ||
 		    !kr_check_ti_strong(tibuf)) {
@@ -76,15 +77,17 @@ int kr_raana_discover(void)
 	}
 	ks_dbg("[raana] ti=0x%lx\n", ti);
 
-	if (!kr_setup_token_table(ti))
+	if (!kr_setup_token_table(ti)) {
 		return 0;
+	}
 
 	if (h->offsets) {
 		unsigned long best_cand = 0;
 		int best_len = 0;
 
-		if (!kr_hint_commit_offsets(h, &best_cand, &best_len))
+		if (!kr_hint_commit_offsets(h, &best_cand, &best_len)) {
 			return 0;
+		}
 	} else {
 		raana_offsets_phase(&ctx, ti, kltable_addr);
 	}

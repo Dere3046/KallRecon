@@ -14,6 +14,7 @@
 #define KS_WIN_SIZE	(64 * 1024)	/* slide window chunk */
 #define KS_WIN_MARGIN	512		/* slide window overlap */
 #define KS_HOLE_MAX	(8 * 1024 * 1024)	/* hole probe cap */
+#define SLIDE_BUF_WORDS	(18 * 1024)
 
 extern unsigned int slide_buf[];
 
