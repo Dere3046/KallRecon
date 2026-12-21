@@ -51,7 +51,7 @@ Thanks to [ninondev](https://github.com/ninondev) for reporting
 the token table bounds issue.
 
 Thanks to [ha7v](https://github.com/ha7v) for security hardening,
-lookup/discovery optimizations, and ARM64/x86_64 runtime testing.
+lookup/discovery optimizations, and x86_64 runtime testing.
 
 ## license
 
